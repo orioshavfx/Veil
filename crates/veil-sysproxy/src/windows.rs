@@ -28,10 +28,10 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinInet::{
     INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_OPTION_REFRESH,
-    INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_PER_CONNECTION_FLAGS,
-    INTERNET_PER_CONNECTION_OPTION_LISTW, INTERNET_PER_CONNECTION_OPTIONW,
-    INTERNET_PER_CONNECTION_OPTIONW_0, INTERNET_PER_CONNECTION_PROXY_BYPASS,
-    INTERNET_PER_CONNECTION_PROXY_SERVER, InternetQueryOptionW, InternetSetOptionW,
+    INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_PER_CONN_FLAGS,
+    INTERNET_PER_CONN_OPTION_LISTW, INTERNET_PER_CONN_OPTIONW,
+    INTERNET_PER_CONN_OPTIONW_0, INTERNET_PER_CONN_PROXY_BYPASS,
+    INTERNET_PER_CONN_PROXY_SERVER, InternetQueryOptionW, InternetSetOptionW,
     PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY,
 };
 use windows_sys::Win32::Networking::WinSock::{
@@ -93,27 +93,27 @@ struct ProxyBackup {
 
 fn query_wininet_proxy() -> Result<ProxyBackup> {
     let mut options = [
-        INTERNET_PER_CONNECTION_OPTIONW {
-            dwOption: INTERNET_PER_CONNECTION_FLAGS,
-            Value: INTERNET_PER_CONNECTION_OPTIONW_0 { dwValue: 0 },
+        INTERNET_PER_CONN_OPTIONW {
+            dwOption: INTERNET_PER_CONN_FLAGS,
+            Value: INTERNET_PER_CONN_OPTIONW_0 { dwValue: 0 },
         },
-        INTERNET_PER_CONNECTION_OPTIONW {
-            dwOption: INTERNET_PER_CONNECTION_PROXY_SERVER,
-            Value: INTERNET_PER_CONNECTION_OPTIONW_0 { pszValue: std::ptr::null_mut() },
+        INTERNET_PER_CONN_OPTIONW {
+            dwOption: INTERNET_PER_CONN_PROXY_SERVER,
+            Value: INTERNET_PER_CONN_OPTIONW_0 { pszValue: std::ptr::null_mut() },
         },
-        INTERNET_PER_CONNECTION_OPTIONW {
-            dwOption: INTERNET_PER_CONNECTION_PROXY_BYPASS,
-            Value: INTERNET_PER_CONNECTION_OPTIONW_0 { pszValue: std::ptr::null_mut() },
+        INTERNET_PER_CONN_OPTIONW {
+            dwOption: INTERNET_PER_CONN_PROXY_BYPASS,
+            Value: INTERNET_PER_CONN_OPTIONW_0 { pszValue: std::ptr::null_mut() },
         },
     ];
-    let mut list = INTERNET_PER_CONNECTION_OPTION_LISTW {
-        dwSize: size_of::<INTERNET_PER_CONNECTION_OPTION_LISTW>() as u32,
+    let mut list = INTERNET_PER_CONN_OPTION_LISTW {
+        dwSize: size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
         pszConnection: std::ptr::null_mut(),
         dwOptionCount: options.len() as u32,
         dwOptionError: 0,
         pOptions: options.as_mut_ptr(),
     };
-    let mut size = size_of::<INTERNET_PER_CONNECTION_OPTION_LISTW>() as u32;
+    let mut size = size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32;
     let ok = unsafe {
         InternetQueryOptionW(
             std::ptr::null_mut(),
@@ -148,21 +148,21 @@ fn apply_wininet_proxy(flags: u32, server: &str, bypass: &str) -> Result<()> {
     let mut server_w = to_wide_null(server);
     let mut bypass_w = to_wide_null(bypass);
     let mut options = [
-        INTERNET_PER_CONNECTION_OPTIONW {
-            dwOption: INTERNET_PER_CONNECTION_FLAGS,
-            Value: INTERNET_PER_CONNECTION_OPTIONW_0 { dwValue: flags },
+        INTERNET_PER_CONN_OPTIONW {
+            dwOption: INTERNET_PER_CONN_FLAGS,
+            Value: INTERNET_PER_CONN_OPTIONW_0 { dwValue: flags },
         },
-        INTERNET_PER_CONNECTION_OPTIONW {
-            dwOption: INTERNET_PER_CONNECTION_PROXY_SERVER,
-            Value: INTERNET_PER_CONNECTION_OPTIONW_0 { pszValue: server_w.as_mut_ptr() },
+        INTERNET_PER_CONN_OPTIONW {
+            dwOption: INTERNET_PER_CONN_PROXY_SERVER,
+            Value: INTERNET_PER_CONN_OPTIONW_0 { pszValue: server_w.as_mut_ptr() },
         },
-        INTERNET_PER_CONNECTION_OPTIONW {
-            dwOption: INTERNET_PER_CONNECTION_PROXY_BYPASS,
-            Value: INTERNET_PER_CONNECTION_OPTIONW_0 { pszValue: bypass_w.as_mut_ptr() },
+        INTERNET_PER_CONN_OPTIONW {
+            dwOption: INTERNET_PER_CONN_PROXY_BYPASS,
+            Value: INTERNET_PER_CONN_OPTIONW_0 { pszValue: bypass_w.as_mut_ptr() },
         },
     ];
-    let mut list = INTERNET_PER_CONNECTION_OPTION_LISTW {
-        dwSize: size_of::<INTERNET_PER_CONNECTION_OPTION_LISTW>() as u32,
+    let mut list = INTERNET_PER_CONN_OPTION_LISTW {
+        dwSize: size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
         pszConnection: std::ptr::null_mut(),
         dwOptionCount: options.len() as u32,
         dwOptionError: 0,
@@ -173,7 +173,7 @@ fn apply_wininet_proxy(flags: u32, server: &str, bypass: &str) -> Result<()> {
             std::ptr::null_mut(),
             INTERNET_OPTION_PER_CONNECTION_OPTION,
             (&raw mut list).cast(),
-            size_of::<INTERNET_PER_CONNECTION_OPTION_LISTW>() as u32,
+            size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
         )
     };
     if ok == 0 {
