@@ -7,8 +7,13 @@ brew install --cask orioshavfx/veil/veil
 ```
 Linux
 ```
-curl -fsSL [https://raw.githubusercontent.com/orioshavfx/Veil/main/install.sh](https://raw.githubusercontent.com/orioshavfx/Veil/main/install.sh) | sh
+curl -fsSL https://raw.githubusercontent.com/orioshavfx/Veil/main/install.sh | sh
 ```
+Windows
+```
+irm https://raw.githubusercontent.com/orioshavfx/Veil/main/install.ps1 | iex
+```
+
 
 The full name `orioshavfx/veil/veil` installs this one cask from the third-party tap without
 trusting the whole tap. To trust everything in the tap instead (so that `brew install --cask veil`
