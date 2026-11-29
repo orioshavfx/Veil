@@ -20,14 +20,11 @@ trusting the whole tap. To trust everything in the tap instead (so that `brew in
 works too): `brew tap orioshavfx/veil && brew trust orioshavfx/veil`. Or download `Veil.zip` from
 [Releases](https://github.com/orioshavfx/Veil/releases/latest) and see [Install](#install-macos-apple-silicon-macos-11-or-newer).
 
-A VPN / proxy client for macOS, written in Rust with a [Tauri 2](https://tauri.app) interface.
+A VPN / proxy client, written in Rust with a [Tauri 2](https://tauri.app) interface.
 
 Veil is **only a client**: it has no built-in servers, subscriptions or VPN service. You add your
 own servers (share links or subscription URLs) and set up routing rules yourself.
 
-> **Status: beta (1.0.0-beta.3).** macOS on Apple Silicon is the supported platform. The
-> Windows build exists, but its TUN mode has not been verified on real machines. Expect rough
-> edges. Read [Security notes](#security-notes) before using it.
 
 ## Features
 
@@ -56,11 +53,7 @@ own servers (share links or subscription URLs) and set up routing rules yourself
 
 The interface is English only.
 
-## Install (macOS, Apple Silicon, macOS 11 or newer)
-
-With Homebrew: `brew install --cask orioshavfx/veil/veil` (see the top of this page).
-
-By hand:
+By hand installation on mac:
 
 1. Download `Veil.zip` and `SHA256SUMS` from the [latest release](https://github.com/orioshavfx/Veil/releases/latest)
    and check the download: `shasum -a 256 -c SHA256SUMS --ignore-missing`.
