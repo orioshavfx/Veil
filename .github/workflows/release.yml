@@ -148,9 +148,9 @@ jobs:
         # prereleases, so such a release would never reach the installed apps.
         run: |
           if ! gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-                      gh release create "$TAG"
-                        dist/Veil.zip dist/Veil.app.tar.gz dist/Veil.app.tar.gz.sig dist/latest.json dist/SHA256SUMS
-                        --title "Veil $TAG" --notes-file notes.md --latest --target "$GITHUB_SHA"
+            gh release create "$TAG" \
+              dist/Veil.zip dist/Veil.app.tar.gz dist/Veil.app.tar.gz.sig dist/latest.json dist/SHA256SUMS \
+              --title "Veil $TAG" --notes-file notes.md --latest --target "$GITHUB_SHA"
           fi
 
       - name: Bump the Homebrew cask
@@ -233,6 +233,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-      - uses: actions/checkout@v4
-      - run: gh release upload "$TAG" dist/linux/* --clobber -R "${GITHUB_REPOSITORY}"        env:
-          GH_TOKEN: ${{ github.token }}
+          gh release upload "$TAG" dist/linux/* --clobber -R "${GITHUB_REPOSITORY}"
