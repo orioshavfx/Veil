@@ -147,9 +147,11 @@ jobs:
         # releases/latest/download/latest.json, and GitHub's "latest release" skips drafts and
         # prereleases, so such a release would never reach the installed apps.
         run: |
-          gh release create "$TAG" \
-            dist/Veil.zip dist/Veil.app.tar.gz dist/Veil.app.tar.gz.sig dist/latest.json dist/SHA256SUMS \
-            --title "Veil $TAG" --notes-file notes.md --latest --target "$GITHUB_SHA"
+          if ! gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+                      gh release create "$TAG"
+                        dist/Veil.zip dist/Veil.app.tar.gz dist/Veil.app.tar.gz.sig dist/latest.json dist/SHA256SUMS
+                        --title "Veil $TAG" --notes-file notes.md --latest --target "$GITHUB_SHA"
+          fi
 
       - name: Bump the Homebrew cask
         env:
