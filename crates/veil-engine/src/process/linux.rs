@@ -21,7 +21,7 @@ fn parse_proc_ipv6(hex: &str) -> Option<Ipv6Addr> {
         return None;
     }
     let mut bytes = [0u8; 16];
-    for (i, chunk) in hex.as_bytes().chunks_exact(8).enumerate() {
+    for (i, chunk) in hex.as_bytes().as_chunks::<8>().0.iter().enumerate() {
         let s = std::str::from_utf8(chunk).ok()?;
         let word = u32::from_str_radix(s, 16).ok()?;
         bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_ne_bytes());
