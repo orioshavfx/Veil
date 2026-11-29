@@ -1,7 +1,13 @@
 # Veil
 
+# Installation
+macOS
 ```
 brew install --cask orioshavfx/veil/veil
+```
+Linux
+```
+curl -fsSL [https://raw.githubusercontent.com/orioshavfx/Veil/main/install.sh](https://raw.githubusercontent.com/orioshavfx/Veil/main/install.sh) | sh
 ```
 
 The full name `orioshavfx/veil/veil` installs this one cask from the third-party tap without
