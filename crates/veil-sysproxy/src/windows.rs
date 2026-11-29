@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -70,7 +70,7 @@ pub const BYPASS: &[&str] = &[
     "<local>",
 ];
 
-static TUN_SETUP_LOCK: Mutex<()> = Mutex::new(());
+static TUN_SETUP_LOCK: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 static TUN_NAME: Mutex<Option<String>> = Mutex::new(None);
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -348,9 +348,10 @@ pub fn default_gateway() -> Result<IpAddr> {
     Ok(best_ipv4_default()?.gateway)
 }
 
-pub fn default_route_snapshot() -> Result<(String, IpAddr, NonZeroU32)> {
+pub fn default_route_snapshot() -> Result<(String, Option<IpAddr>, Vec<IpAddr>)> {
     let b = best_ipv4_default()?;
-    Ok((b.alias, b.gateway, b.index))
+    let dns = system_dns().unwrap_or_default();
+    Ok((b.alias, Some(b.gateway), dns))
 }
 
 fn create_route(luid: NET_LUID_LH, dst: SOCKADDR_INET, prefix_len: u8, next_hop: SOCKADDR_INET, metric: u32) -> Result<()> {
@@ -440,11 +441,15 @@ pub fn add_host_route(ip: IpAddr, gateway: IpAddr) -> bool {
 
 pub fn remove_host_route(ip: IpAddr) {
     if let Ok(def) = best_ipv4_default() {
-        remove_host_route_via(ip, def.gateway);
+        remove_host_route_via(ip, Some(def.gateway));
     }
 }
 
-pub fn remove_host_route_via(ip: IpAddr, gateway: IpAddr) {
+pub fn remove_host_route_via(ip: IpAddr, gateway: Option<IpAddr>) {
+    let Some(gateway) = gateway else {
+        remove_host_route(ip);
+        return;
+    };
     let (IpAddr::V4(dst), IpAddr::V4(gw)) = (ip, gateway) else {
         return;
     };
@@ -571,11 +576,30 @@ pub fn dns_restore(backup_path: &Path) -> Result<bool> {
 
 // ---- Compatibility stubs (to be removed in Stage 2 with Windows Service) ----
 
-pub fn tun_setup_lock() -> MutexGuard<'static, ()> {
-    TUN_SETUP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+/// Send-safe guard serializing TUN setup/teardown across blocking threads.
+pub struct TunSetupGuard(());
+
+impl Drop for TunSetupGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &TUN_SETUP_LOCK;
+        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *held = false;
+        cvar.notify_one();
+    }
 }
 
-pub fn wait_tun_address(iface: &str, _addr: IpAddr, timeout: Duration) -> Result<()> {
+pub fn tun_setup_lock() -> TunSetupGuard {
+    let (lock, cvar) = &TUN_SETUP_LOCK;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *held {
+        held = cvar.wait(held).unwrap_or_else(|e| e.into_inner());
+    }
+    *held = true;
+    TunSetupGuard(())
+}
+
+pub fn wait_tun_address(iface: &str) -> Result<()> {
+    let timeout = Duration::from_secs(10);
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if alias_to_luid(iface).is_ok() {
@@ -594,13 +618,15 @@ pub fn nrpt_disable() -> Result<()> {
     Ok(())
 }
 
-pub fn nrpt_disable_fast() {}
+pub fn nrpt_disable_fast() -> Result<()> {
+    Ok(())
+}
 
 pub fn system_resolver_works() -> bool {
     true
 }
 
-pub fn cleanup_orphan_host_routes(_servers: &[IpAddr]) {}
+pub fn cleanup_orphan_host_routes(_gateway: IpAddr) {}
 
 pub fn tun_cleanup() -> CleanupReport {
     remove_tun_routes(TUN_ADAPTER_NAME);
