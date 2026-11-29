@@ -124,14 +124,9 @@ mod imp {
     }
 
     pub fn render(exe: &str) -> String {
-        let escaped = exe.replace('\', "\\").replace('"', "\"");
+        let escaped = exe.replace('\\', "\\\\").replace('"', "\\\"");
         format!(
-            "[Desktop Entry]
-Type=Application
-Name=Veil
-Exec="{escaped}" {}
-X-GNOME-Autostart-enabled=true
-",
+            "[Desktop Entry]\nType=Application\nName=Veil\nExec=\"{escaped}\" {}\nX-GNOME-Autostart-enabled=true\n",
             crate::core::HIDDEN_ARG
         )
     }
@@ -156,7 +151,7 @@ X-GNOME-Autostart-enabled=true
         #[test]
         fn desktop_entry_runs_hidden() {
             let d = super::render("/usr/bin/veil-app");
-            assert!(d.contains("Exec="/usr/bin/veil-app" --hidden"));
+            assert!(d.contains("Exec=\"/usr/bin/veil-app\" --hidden"));
             assert!(d.contains("X-GNOME-Autostart-enabled=true"));
         }
     }
