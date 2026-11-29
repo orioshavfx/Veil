@@ -19,7 +19,7 @@ pub enum TunRoutes {
 }
 
 impl TunRoutes {
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    #[allow(dead_code)]
     fn v4(self) -> &'static [&'static str] {
         match self {
             TunRoutes::All => &["0.0.0.0/1", "128.0.0.0/1"],
@@ -85,8 +85,6 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
-#[cfg(any(windows, test))]
-mod winnet;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
