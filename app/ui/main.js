@@ -40,6 +40,10 @@ const MODE_DESC = {
     proxy: 'Uses the macOS system proxy. No password needed.',
     tun: 'Routes all system traffic, including apps that ignore the proxy. Asks for an administrator password the first time.',
   },
+  linux: {
+    proxy: 'Uses the desktop system proxy (GNOME / KDE). No password needed.',
+    tun: 'Routes all system traffic, including apps that ignore the proxy. Installs a systemd helper and asks for an administrator password the first time.',
+  },
   windows: {
     proxy: 'Uses the Windows system proxy. No administrator rights needed.',
     tun: 'Routes all traffic, including apps that ignore the proxy. Veil restarts with administrator permission (Windows asks you to confirm).',

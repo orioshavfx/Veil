@@ -106,6 +106,11 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{INSTALL_PATH, PLIST_PATH, SOCKET_PATH, call, install, uninstall};
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{INSTALL_PATH, SOCKET_PATH, UNIT_PATH, call, install, uninstall};
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

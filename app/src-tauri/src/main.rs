@@ -207,11 +207,13 @@ async fn ping_all(core: CoreState<'_>) -> Result<(), String> {
 const TRAY_ID: &str = "main";
 // SF Symbols "shield" / "shield.fill", rendered by app/tools/render-symbols.swift.
 // macOS tints the black ones (template images); Windows gets white ones on a dark taskbar.
+#[cfg(not(target_os = "linux"))]
 const TRAY_OFF: &[u8] = include_bytes!("../icons/tray-off.png");
+#[cfg(not(target_os = "linux"))]
 const TRAY_ON: &[u8] = include_bytes!("../icons/tray-on.png");
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const TRAY_OFF_WHITE: &[u8] = include_bytes!("../icons/tray-off-white.png");
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const TRAY_ON_WHITE: &[u8] = include_bytes!("../icons/tray-on-white.png");
 
 /// Whether the Windows taskbar is dark (the default), so the tray needs white icons.
@@ -245,7 +247,9 @@ fn tray_icon(connected: bool) -> tauri::image::Image<'static> {
         (true, false) => TRAY_ON,
         (false, false) => TRAY_OFF,
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let bytes = if connected { TRAY_ON_WHITE } else { TRAY_OFF_WHITE };
+    #[cfg(not(any(windows, target_os = "linux")))]
     let bytes = if connected { TRAY_ON } else { TRAY_OFF };
     tauri::image::Image::from_bytes(bytes).expect("bundled tray icon")
 }
@@ -379,12 +383,17 @@ fn show_window(app: &AppHandle) {
     }
 }
 
-/// Where the log goes: ~/Library/Logs/Veil on macOS, %LOCALAPPDATA%\Veil on Windows.
+/// Where the log goes: ~/Library/Logs/Veil on macOS, ~/.local/state/veil on Linux, %LOCALAPPDATA%\Veil on Windows.
 fn log_dir() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     return std::env::var_os("LOCALAPPDATA").map(|d| std::path::Path::new(&d).join("Veil"));
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     return std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join("Library/Logs/Veil"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    return std::env::var_os("XDG_STATE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(|d| std::path::Path::new(&d).join("veil"))
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".local/state/veil")));
 }
 
 /// Log file for bug reports: veil.log in `log_dir()`.
@@ -671,8 +680,8 @@ fn main() {
                 .icon_as_template(cfg!(target_os = "macos"))
                 .tooltip("Veil — Disconnected")
                 .menu(&tray_menu(&handle, &app.state::<Mutex<Core>>().blocking_lock().tray_info())?)
-                // Right click: the menu. Left click: the menu bar panel on macOS, the window on Windows.
-                .show_menu_on_left_click(false)
+                // Right click: the menu. Left click: popover on macOS, window on Windows, menu on Linux (AppIndicator).
+                .show_menu_on_left_click(cfg!(target_os = "linux"))
                 .on_tray_icon_event(|tray, event| {
                     #[cfg(target_os = "macos")]
                     popover::mac::on_tray_event(tray, &event);
@@ -790,11 +799,11 @@ fn main() {
                 });
             }
 
-            // Helper watch (macOS TUN): watches both standby (kill switch) and active TUN
+            // Helper watch (macOS & Linux TUN): watches both standby (kill switch) and active TUN
             // sessions. A helper that restarted or a TUN loop that died leaves either no
             // network or no protection; never keep showing "Connected" or "Standby".
             // The helper is queried without the core lock, and the loop ends when quitting.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {

@@ -33,7 +33,7 @@ pub struct Core {
     standby_epoch: u64,
     /// Bumped on every active TUN session start/resume, so a stale helper check cannot
     /// disconnect a newer session.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     tun_epoch: u64,
     connected_at: Option<Instant>,
     last_error: Option<String>,
@@ -915,7 +915,7 @@ impl Core {
 
     /// The standby to watch (see [`standby_check`]), taken under the lock so the helper
     /// query runs without it: `None` when there is no standby (or none on this platform).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     pub fn standby_token(&self) -> Option<u64> {
         (STANDBY_AVAILABLE && self.standby && matches!(self.conn, Some(Conn::Tun))).then_some(self.standby_epoch)
     }
@@ -923,7 +923,7 @@ impl Core {
     /// The helper no longer holds the standby that `token` names (it stopped, restarted or
     /// lost its TUN): stop what is left and say so instead of showing a block that is not
     /// there. False when that standby already ended some other way.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     pub async fn standby_lost(&mut self, token: u64) -> bool {
         if self.standby_token() != Some(token) {
             return false;
@@ -934,15 +934,15 @@ impl Core {
         true
     }
 
-    /// Active (non-standby) macOS TUN session token to watch without holding the core lock.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// Active (non-standby) helper TUN session token to watch without holding the core lock.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     pub fn tun_token(&self) -> Option<u64> {
         (!self.standby && matches!(self.conn, Some(Conn::Tun))).then_some(self.tun_epoch)
     }
 
     /// The helper stopped or lost the active TUN session that `token` names: tear down the
     /// local state and, if the kill switch is on, bring standby back up.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     pub async fn tun_lost(&mut self, token: u64) -> bool {
         if self.tun_token() != Some(token) {
             return false;
@@ -1068,23 +1068,23 @@ impl Drop for ConnectingFlag {
     }
 }
 
-pub const TUN_AVAILABLE: bool = cfg!(any(target_os = "macos", windows));
+pub const TUN_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));
 
-/// Standby (kill switch) needs the TUN in the privileged helper: macOS only.
-pub const STANDBY_AVAILABLE: bool = cfg!(target_os = "macos");
+/// Standby (kill switch) needs the TUN in the privileged helper: macOS and Linux.
+pub const STANDBY_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 const STANDBY_LOST_MSG: &str = "Standby ended: the TUN helper stopped. Rule sites are no longer blocked.";
 
 /// How often the app asks the helper whether the standby still holds.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub const STANDBY_CHECK_EVERY: Duration = Duration::from_secs(3);
 
 /// Failed helper queries in a row after which the standby counts as lost.
 const STANDBY_MAX_FAILURES: u32 = 2;
 
 /// The answer to one `Status` query while on standby.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StandbyReply {
     /// The helper answered.
@@ -1093,7 +1093,7 @@ pub enum StandbyReply {
     Failed,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StandbyVerdict {
     Holds,
@@ -1103,7 +1103,7 @@ pub enum StandbyVerdict {
 /// The standby watch, free of I/O: from one reply and the failures in a row before it,
 /// the verdict and the new count. A plain answer that the session is gone ends the
 /// standby at once; a single failed query does not, two in a row do.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub fn standby_check(reply: StandbyReply, failures: u32) -> (StandbyVerdict, u32) {
     match reply {
         StandbyReply::Status { running: true, standby: true } => (StandbyVerdict::Holds, 0),
@@ -1118,7 +1118,7 @@ pub fn standby_check(reply: StandbyReply, failures: u32) -> (StandbyVerdict, u32
 
 /// The active TUN watch, free of I/O: same rules as [`standby_check`], expecting a running
 /// non-standby session.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub fn tun_check(reply: StandbyReply, failures: u32) -> (StandbyVerdict, u32) {
     match reply {
         StandbyReply::Status { running: true, standby: false } => (StandbyVerdict::Holds, 0),

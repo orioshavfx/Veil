@@ -37,11 +37,14 @@ async fn stop(state: &mut State) {
 }
 
 fn process_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 || *libc::__error() == libc::EPERM }
+    unsafe { libc::kill(pid as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
 }
 
 /// Root-only DNS backup written by the helper itself; never taken from the client.
+#[cfg(target_os = "macos")]
 const DNS_BACKUP_DIR: &str = "/Library/Application Support/dev.veil.helper";
+#[cfg(not(target_os = "macos"))]
+const DNS_BACKUP_DIR: &str = "/var/lib/veil-helper";
 const DNS_BACKUP_FILE: &str = "dns-backup.json";
 
 fn home_dir_of(uid: u32) -> Option<PathBuf> {

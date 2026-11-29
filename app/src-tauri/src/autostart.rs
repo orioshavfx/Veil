@@ -7,9 +7,9 @@
 
 use anyhow::Result;
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub const AVAILABLE: bool = true;
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub const AVAILABLE: bool = false;
 
 /// Adds (`on`) or removes the autostart entry for the running executable.
@@ -105,7 +105,64 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Context, Result};
+
+    const FILE_NAME: &str = "dev.veil.app.desktop";
+
+    fn desktop_path() -> Result<PathBuf> {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))
+            .context("neither XDG_CONFIG_HOME nor HOME is set")?;
+        Ok(config.join("autostart").join(FILE_NAME))
+    }
+
+    pub fn render(exe: &str) -> String {
+        let escaped = exe.replace('\', "\\").replace('"', "\"");
+        format!(
+            "[Desktop Entry]
+Type=Application
+Name=Veil
+Exec="{escaped}" {}
+X-GNOME-Autostart-enabled=true
+",
+            crate::core::HIDDEN_ARG
+        )
+    }
+
+    pub fn set(on: bool) -> Result<()> {
+        let path = desktop_path()?;
+        if !on {
+            return match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e).context("removing the autostart entry"),
+            };
+        }
+        let exe = std::env::current_exe().context("cannot find the app")?;
+        let exe = exe.to_str().context("the app path is not valid UTF-8")?;
+        fs::create_dir_all(path.parent().context("no autostart folder")?)?;
+        fs::write(&path, render(exe)).context("writing the autostart entry")
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn desktop_entry_runs_hidden() {
+            let d = super::render("/usr/bin/veil-app");
+            assert!(d.contains("Exec="/usr/bin/veil-app" --hidden"));
+            assert!(d.contains("X-GNOME-Autostart-enabled=true"));
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod imp {
     use anyhow::{Result, bail};
 

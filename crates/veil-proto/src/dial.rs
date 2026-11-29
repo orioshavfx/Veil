@@ -79,7 +79,31 @@ fn pin_socket(s: &Socket, v4: bool, if_index: NonZeroU32) -> io::Result<()> {
     if rc != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+/// Binds the socket to `if_index` via `SO_BINDTODEVICE` so Linux routes it via
+/// the physical interface's default route instead of the TUN split routes.
+#[cfg(target_os = "linux")]
+fn pin_socket(s: &Socket, _v4: bool, if_index: NonZeroU32) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
+    let ptr = unsafe { libc::if_indextoname(if_index.get(), name.as_mut_ptr()) };
+    if ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let cstr = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    let bytes = cstr.to_bytes_with_nul();
+    let rc = unsafe {
+        libc::setsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            bytes.as_ptr().cast(),
+            bytes.len() as libc::socklen_t,
+        )
+    };
+    if rc != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn pin_socket(_s: &Socket, _v4: bool, _if_index: NonZeroU32) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "interface pinning is not supported on this OS"))
 }

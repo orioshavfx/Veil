@@ -886,9 +886,9 @@ async fn reroute(
     let (old_phys, old_gw, old_scoped) = (cfg.state.phys.clone(), cfg.state.gateway, cfg.scoped_default);
     let old_routes = cfg.host_routes.clone();
     let (new_phys, new_gw, servers) = (next.phys.clone(), next.gateway, cfg.servers.clone());
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let (tun_name, dns_backup) = (tun_name.to_string(), dns_backup.to_path_buf());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = (tun_name, dns_backup);
     let done = blocking(move || {
         for ip in old_routes {
@@ -902,7 +902,7 @@ async fn reroute(
             _ => false,
         };
         let added = new_gw.map(|gw| add_host_routes(servers, gw)).unwrap_or_default();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             if let Err(e) = veil_sysproxy::add_tun_routes(&tun_name, routes) {
                 tracing::warn!("re-applying TUN routes: {e:#}");
