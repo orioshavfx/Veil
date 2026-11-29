@@ -31,6 +31,10 @@ pub struct Core {
     /// Bumped on every entry into standby, so a helper check that started before a
     /// reconnect and a new standby cannot end the new one.
     standby_epoch: u64,
+    /// Bumped on every active TUN session start/resume, so a stale helper check cannot
+    /// disconnect a newer session.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    tun_epoch: u64,
     connected_at: Option<Instant>,
     last_error: Option<String>,
     /// Set after the app started an elevated copy of itself and should now quit.
@@ -129,7 +133,8 @@ impl TrafficSource {
             }
             TrafficSource::Tun(secs) => {
                 let s = tokio::task::spawn_blocking(veil_helper::status).await.ok().and_then(Result::ok);
-                (s.as_ref().map_or(0, |s| s.upload), s.as_ref().map_or(0, |s| s.download), secs, true)
+                let alive = s.as_ref().is_some_and(|s| s.running && !s.standby);
+                (s.as_ref().map_or(0, |s| s.upload), s.as_ref().map_or(0, |s| s.download), secs, alive)
             }
             TrafficSource::None => (0, 0, 0, false),
         };
@@ -183,6 +188,7 @@ impl Core {
             conn: None,
             standby: false,
             standby_epoch: 0,
+            tun_epoch: 0,
             connected_at: None,
             last_error,
             relaunch: false,
@@ -646,6 +652,7 @@ impl Core {
                     // treating the session as standby (the standby watch would then call the
                     // helper's "no standby" a lost one and stop the TUN a second later).
                     self.standby = false;
+                    self.tun_epoch += 1;
                     self.connected_at = Some(Instant::now());
                     return Ok(());
                 }
@@ -736,6 +743,7 @@ impl Core {
                     };
                     tokio::task::spawn_blocking(move || veil_helper::call(&req)).await??;
                     self.conn = Some(Conn::Tun);
+                    self.tun_epoch += 1;
                 }
             }
         }
@@ -926,6 +934,32 @@ impl Core {
         true
     }
 
+    /// Active (non-standby) macOS TUN session token to watch without holding the core lock.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn tun_token(&self) -> Option<u64> {
+        (!self.standby && matches!(self.conn, Some(Conn::Tun))).then_some(self.tun_epoch)
+    }
+
+    /// The helper stopped or lost the active TUN session that `token` names: tear down the
+    /// local state and, if the kill switch is on, bring standby back up.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub async fn tun_lost(&mut self, token: u64) -> bool {
+        if self.tun_token() != Some(token) {
+            return false;
+        }
+        tracing::error!("the TUN helper stopped while connected: disconnecting");
+        self.disconnect().await;
+        if self.standby_allowed() {
+            self.start_in_standby().await;
+        }
+        self.last_error = Some(if self.standby {
+            "The TUN tunnel stopped unexpectedly. Kill switch kept VPN traffic blocked; connect again.".into()
+        } else {
+            "The TUN tunnel stopped unexpectedly and Veil disconnected. Connect again.".into()
+        });
+        true
+    }
+
     /// What `traffic()` needs, taken under the lock so the query runs without it.
     pub fn traffic_source(&self) -> TrafficSource {
         let seconds = self.connected_at.map_or(0, |t| t.elapsed().as_secs());
@@ -1073,6 +1107,21 @@ pub enum StandbyVerdict {
 pub fn standby_check(reply: StandbyReply, failures: u32) -> (StandbyVerdict, u32) {
     match reply {
         StandbyReply::Status { running: true, standby: true } => (StandbyVerdict::Holds, 0),
+        StandbyReply::Status { .. } => (StandbyVerdict::Lost, 0),
+        StandbyReply::Failed => {
+            let failures = failures.saturating_add(1);
+            let verdict = if failures >= STANDBY_MAX_FAILURES { StandbyVerdict::Lost } else { StandbyVerdict::Holds };
+            (verdict, failures)
+        }
+    }
+}
+
+/// The active TUN watch, free of I/O: same rules as [`standby_check`], expecting a running
+/// non-standby session.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn tun_check(reply: StandbyReply, failures: u32) -> (StandbyVerdict, u32) {
+    match reply {
+        StandbyReply::Status { running: true, standby: false } => (StandbyVerdict::Holds, 0),
         StandbyReply::Status { .. } => (StandbyVerdict::Lost, 0),
         StandbyReply::Failed => {
             let failures = failures.saturating_add(1);

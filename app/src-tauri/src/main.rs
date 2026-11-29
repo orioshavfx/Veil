@@ -184,6 +184,10 @@ async fn startup_connect(handle: AppHandle) {
                 Err(e) => tracing::warn!("auto-connect gave up: {e:#}"),
             }
         }
+        let connected = handle.state::<Mutex<Core>>().lock().await.is_connected();
+        if !connected {
+            handle.state::<Mutex<Core>>().lock().await.start_in_standby().await;
+        }
     }
     update_tray(&handle).await;
     let _ = tauri::Emitter::emit(&handle, "state-changed", ());
@@ -786,41 +790,61 @@ fn main() {
                 });
             }
 
-            // Standby (kill switch, macOS): the helper keeps the block, so ask it every few
-            // seconds whether it still does. A helper that restarted or a TUN loop that died
-            // leaves either no network or no protection; never keep showing "Standby".
-            // Only standby is checked, the helper is queried without the core lock, and the
-            // loop ends when the app quits.
+            // Helper watch (macOS TUN): watches both standby (kill switch) and active TUN
+            // sessions. A helper that restarted or a TUN loop that died leaves either no
+            // network or no protection; never keep showing "Connected" or "Standby".
+            // The helper is queried without the core lock, and the loop ends when quitting.
             #[cfg(target_os = "macos")]
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    use crate::core::{STANDBY_CHECK_EVERY, StandbyReply, StandbyVerdict, standby_check};
-                    let mut watched: Option<u64> = None;
+                    use crate::core::{STANDBY_CHECK_EVERY, StandbyReply, StandbyVerdict, standby_check, tun_check};
+                    #[derive(Clone, Copy, PartialEq, Eq)]
+                    enum WatchTarget {
+                        Standby(u64),
+                        Active(u64),
+                    }
+                    let mut watched: Option<WatchTarget> = None;
                     let mut failures = 0;
                     loop {
                         tokio::time::sleep(STANDBY_CHECK_EVERY).await;
                         if EXITING.load(std::sync::atomic::Ordering::SeqCst) {
                             break;
                         }
-                        let token = handle.state::<Mutex<Core>>().lock().await.standby_token();
-                        if token != watched {
-                            watched = token;
+                        let target = {
+                            let core = handle.state::<Mutex<Core>>();
+                            let c = core.lock().await;
+                            c.standby_token()
+                                .map(WatchTarget::Standby)
+                                .or_else(|| c.tun_token().map(WatchTarget::Active))
+                        };
+                        if target != watched {
+                            watched = target;
                             failures = 0;
                         }
-                        let Some(token) = token else { continue };
+                        let Some(target) = target else { continue };
                         let query = tokio::task::spawn_blocking(veil_helper::status);
                         let reply = match tokio::time::timeout(Duration::from_secs(10), query).await {
                             Ok(Ok(Ok(s))) => StandbyReply::Status { running: s.running, standby: s.standby },
                             _ => StandbyReply::Failed,
                         };
-                        let (verdict, in_a_row) = standby_check(reply, failures);
+                        let (verdict, in_a_row) = match target {
+                            WatchTarget::Standby(_) => standby_check(reply, failures),
+                            WatchTarget::Active(_) => tun_check(reply, failures),
+                        };
                         failures = in_a_row;
                         if reply == StandbyReply::Failed {
-                            tracing::warn!("standby check: helper did not answer ({failures} in a row)");
+                            tracing::warn!("TUN helper check: helper did not answer ({failures} in a row)");
                         }
                         if verdict == StandbyVerdict::Lost && !EXITING.load(std::sync::atomic::Ordering::SeqCst) {
-                            let lost = handle.state::<Mutex<Core>>().lock().await.standby_lost(token).await;
+                            let lost = match target {
+                                WatchTarget::Standby(token) => {
+                                    handle.state::<Mutex<Core>>().lock().await.standby_lost(token).await
+                                }
+                                WatchTarget::Active(token) => {
+                                    handle.state::<Mutex<Core>>().lock().await.tun_lost(token).await
+                                }
+                            };
                             if lost {
                                 update_tray(&handle).await;
                             }

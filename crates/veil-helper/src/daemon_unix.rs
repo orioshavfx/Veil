@@ -310,7 +310,11 @@ async fn stage_geo(geo_dir: PathBuf, uid: u32) -> Result<PathBuf> {
 async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Response {
     match req {
         Request::Status => {
-            let s = shared.lock().await;
+            let mut s = shared.lock().await;
+            if s.engine.as_ref().is_some_and(Engine::tun_failed) {
+                tracing::error!("TUN packet loop died: stopping helper engine");
+                stop(&mut s).await;
+            }
             let (upload, download) = s.engine.as_ref().map_or((0, 0), |e| {
                 (e.stats().upload.load(Ordering::Relaxed), e.stats().download.load(Ordering::Relaxed))
             });
@@ -376,18 +380,23 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 geo_dir,
                 tun: Some(TunOptions { mtu: 1500, dns_backup, routes }),
             };
-            match Engine::start(config).await {
+            match Engine::start_with_standby(config, standby).await {
                 Ok(engine) => {
-                    if standby {
-                        engine.set_standby(true);
-                    }
                     s.engine = Some(engine);
                     let shared = shared.clone();
                     s.watcher = Some(tokio::spawn(async move {
-                        while process_alive(client_pid) {
+                        loop {
                             tokio::time::sleep(Duration::from_secs(2)).await;
+                            if !process_alive(client_pid) {
+                                tracing::info!("client {client_pid} exited, stopping TUN");
+                                break;
+                            }
+                            let dead = shared.lock().await.engine.as_ref().is_some_and(Engine::tun_failed);
+                            if dead {
+                                tracing::error!("TUN packet loop died, stopping TUN");
+                                break;
+                            }
                         }
-                        tracing::info!("client {client_pid} exited, stopping TUN");
                         let mut s = shared.lock().await;
                         s.watcher = None; // this task; don't abort ourselves
                         if let Some(engine) = s.engine.take() {

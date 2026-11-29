@@ -411,6 +411,7 @@ pub fn dns_override(servers: &[std::net::IpAddr], backup_path: &Path) -> Result<
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into()),
     };
+    let list: Vec<String> = servers.iter().map(|s| s.to_string()).collect();
     let missing: Vec<String> = missing_services(&backup, &targets).into_iter().cloned().collect();
     if !missing.is_empty() {
         for service in missing {
@@ -418,13 +419,16 @@ pub fn dns_override(servers: &[std::net::IpAddr], backup_path: &Path) -> Result<
             let servers = if out.contains("aren't any DNS Servers") {
                 Vec::new()
             } else {
-                out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
+                out.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !list.iter().any(|own| own == l))
+                    .map(str::to_string)
+                    .collect()
             };
             backup.push(DnsBackup { service, servers });
         }
         write_backup(backup_path, &serde_json::to_vec_pretty(&backup)?).context("cannot write DNS backup")?;
     }
-    let list: Vec<String> = servers.iter().map(|s| s.to_string()).collect();
     for service in targets {
         let mut args = vec!["-setdnsservers", service.as_str()];
         args.extend(list.iter().map(String::as_str));
@@ -527,24 +531,40 @@ pub fn default_gateway() -> Result<std::net::IpAddr> {
 }
 
 /// Adds routes sending traffic into `iface`; split routes keep the default route intact.
+/// Idempotent for routes that already point at `iface`, so it can safely re-apply after wake.
 pub fn add_tun_routes(iface: &str, routes: TunRoutes) -> Result<()> {
     let ours = routes.v4();
     let foreign: Vec<String> = foreign_split_routes(iface)?;
     let netstat = run("/usr/sbin/netstat", &["-rn", "-f", "inet"])?;
     let clash = ours.iter().any(|net| {
         let short = if *net == "0.0.0.0/1" { "0/1 " } else { "128.0/1 " };
-        netstat.lines().any(|l| l.starts_with(short) && !l.ends_with(iface))
+        netstat
+            .lines()
+            .any(|l| l.starts_with(short) && l.split_whitespace().last() != Some(iface))
     });
     if clash {
         bail!("another VPN is active ({}): turn it off before enabling TUN mode", foreign.join(", "));
     }
     for net in ours {
-        run("/sbin/route", &["-n", "add", "-net", net, "-interface", iface])?;
+        let short = if *net == "0.0.0.0/1" { "0/1 " } else { "128.0/1 " };
+        let already_ours = netstat
+            .lines()
+            .any(|l| l.starts_with(short) && l.split_whitespace().last() == Some(iface));
+        if !already_ours {
+            run("/sbin/route", &["-n", "add", "-net", net, "-interface", iface])?;
+        }
     }
     if routes == TunRoutes::All {
+        let netstat6 = run("/usr/sbin/netstat", &["-rn", "-f", "inet6"]).unwrap_or_default();
         for net in ["::/1", "8000::/1"] {
+            let prefix = format!("{net} ");
+            let already_ours = netstat6
+                .lines()
+                .any(|l| l.starts_with(&prefix) && l.split_whitespace().last() == Some(iface));
             // IPv6 is best effort: some networks have none.
-            if let Err(e) = run("/sbin/route", &["-n", "add", "-inet6", "-net", net, "-interface", iface]) {
+            if !already_ours
+                && let Err(e) = run("/sbin/route", &["-n", "add", "-inet6", "-net", net, "-interface", iface])
+            {
                 tracing::warn!("{e:#}");
             }
         }
@@ -575,7 +595,12 @@ pub fn remove_scoped_default(phys: &str) {
 
 /// Host route to the proxy server through the original gateway.
 pub fn add_host_route(ip: std::net::IpAddr, gateway: std::net::IpAddr) -> bool {
-    ip.is_ipv4() && run("/sbin/route", &["-n", "add", "-host", &ip.to_string(), &gateway.to_string()]).is_ok()
+    if !ip.is_ipv4() {
+        return false;
+    }
+    let (ip_s, gw_s) = (ip.to_string(), gateway.to_string());
+    run("/sbin/route", &["-n", "add", "-host", &ip_s, &gw_s]).is_ok()
+        || run("/sbin/route", &["-n", "change", "-host", &ip_s, &gw_s]).is_ok()
 }
 
 pub fn remove_host_route(ip: std::net::IpAddr) {

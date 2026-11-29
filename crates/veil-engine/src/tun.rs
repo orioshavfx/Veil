@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
 use ipstack::{IpStack, IpStackConfig, IpStackStream, IpStackUdpStream};
@@ -123,15 +123,29 @@ fn next_state(cur: &NetState, seen: &NetState) -> NetState {
 struct NetDebounce {
     candidate: Option<NetState>,
     hits: u32,
+    /// Set after system sleep or a temporary link drop so routes are rebuilt even if
+    /// the same interface and gateway come back.
+    force_refresh: bool,
 }
 
 impl NetDebounce {
+    fn mark_refresh(&mut self) {
+        self.candidate = None;
+        self.hits = 0;
+        self.force_refresh = true;
+    }
+
     /// Feeds one poll (`None`: no usable network). Returns the state to switch to, once.
     fn feed(&mut self, cur: &NetState, seen: Option<NetState>) -> Option<NetState> {
-        let Some(seen) = seen.filter(|s| network_changed(cur, s)) else {
-            *self = Self::default();
+        let Some(seen) = seen else {
+            self.mark_refresh();
             return None;
         };
+        if !self.force_refresh && !network_changed(cur, &seen) {
+            self.candidate = None;
+            self.hits = 0;
+            return None;
+        }
         if self.candidate.as_ref() == Some(&seen) {
             self.hits += 1;
         } else {
@@ -557,7 +571,7 @@ impl Tun {
             servers: Vec::new(),
             host_routes: Vec::new(),
         }));
-        let (watch_stop, watcher) = spawn_net_watch(net.clone(), name.clone(), opts.routes);
+        let (watch_stop, watcher) = spawn_net_watch(net.clone(), name.clone(), opts.routes, opts.dns_backup.clone());
         Ok(Self {
             name,
             task,
@@ -815,30 +829,49 @@ fn spawn_net_watch(
     net: Arc<tokio::sync::Mutex<NetCfg>>,
     tun_name: String,
     routes: TunRoutes,
+    dns_backup: PathBuf,
 ) -> (tokio::sync::oneshot::Sender<()>, JoinHandle<()>) {
     let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         let mut debounce = NetDebounce::default();
+        let mut last_wall = SystemTime::now();
         loop {
             tokio::select! {
                 _ = &mut rx => break,
                 _ = tokio::time::sleep(NET_POLL) => {}
             }
+            let now_wall = SystemTime::now();
+            // Sleep pauses monotonic timers while wall time jumps ahead.
+            let slept = now_wall
+                .duration_since(last_wall)
+                .map_or(true, |d| d > NET_POLL + Duration::from_secs(10));
+            last_wall = now_wall;
+            if slept {
+                tracing::info!("system wake detected: scheduling TUN route refresh");
+                debounce.mark_refresh();
+            }
             let name = tun_name.clone();
             let seen = blocking(move || probe_network(&name)).await.ok().flatten();
             let mut cfg = net.lock().await;
             let Some(next) = debounce.feed(&cfg.state, seen) else { continue };
-            if let Err(e) = reroute(&mut cfg, next, routes).await {
+            if let Err(e) = reroute(&mut cfg, next, routes, &tun_name, &dns_backup).await {
                 tracing::warn!("network changed, but following it failed (will retry): {e:#}");
+                debounce.mark_refresh();
             }
         }
     });
     (tx, task)
 }
 
-/// Moves the bypass to the network `next`. On error nothing is recorded as changed, so
-/// the watcher tries again.
-async fn reroute(cfg: &mut NetCfg, next: NetState, routes: TunRoutes) -> Result<()> {
+/// Moves the bypass to the network `next` and re-applies TUN routes/DNS after wake.
+/// On error nothing is recorded as changed, so the watcher tries again.
+async fn reroute(
+    cfg: &mut NetCfg,
+    next: NetState,
+    routes: TunRoutes,
+    tun_name: &str,
+    dns_backup: &std::path::Path,
+) -> Result<()> {
     let phys = next.phys.clone();
     let if_index = blocking(move || interface_index(&phys)).await??;
     let dns = with_fallbacks(next.dns.as_deref().unwrap_or_default());
@@ -853,6 +886,10 @@ async fn reroute(cfg: &mut NetCfg, next: NetState, routes: TunRoutes) -> Result<
     let (old_phys, old_gw, old_scoped) = (cfg.state.phys.clone(), cfg.state.gateway, cfg.scoped_default);
     let old_routes = cfg.host_routes.clone();
     let (new_phys, new_gw, servers) = (next.phys.clone(), next.gateway, cfg.servers.clone());
+    #[cfg(target_os = "macos")]
+    let (tun_name, dns_backup) = (tun_name.to_string(), dns_backup.to_path_buf());
+    #[cfg(not(target_os = "macos"))]
+    let _ = (tun_name, dns_backup);
     let done = blocking(move || {
         for ip in old_routes {
             remove_host_route(ip, old_gw);
@@ -865,6 +902,15 @@ async fn reroute(cfg: &mut NetCfg, next: NetState, routes: TunRoutes) -> Result<
             _ => false,
         };
         let added = new_gw.map(|gw| add_host_routes(servers, gw)).unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        {
+            if let Err(e) = veil_sysproxy::add_tun_routes(&tun_name, routes) {
+                tracing::warn!("re-applying TUN routes: {e:#}");
+            }
+            if let Err(e) = veil_sysproxy::dns_override(&[IpAddr::V4(DNS_ADDR)], &dns_backup) {
+                tracing::warn!("re-applying DNS override: {e:#}");
+            }
+        }
         (scoped, added)
     })
     .await?;
@@ -1129,6 +1175,19 @@ mod tests {
         assert_eq!(d.feed(&home, Some(home.clone())), None);
         assert_eq!(d.feed(&home, Some(other.clone())), None);
         assert_eq!(d.feed(&home, Some(other.clone())), Some(other));
+
+        // After wake or a temporary drop, the same network still triggers one refresh.
+        let mut d = NetDebounce::default();
+        d.mark_refresh();
+        assert_eq!(d.feed(&home, Some(home.clone())), None);
+        assert_eq!(d.feed(&home, Some(home.clone())), Some(home.clone()));
+        assert_eq!(d.feed(&home, Some(home.clone())), None);
+        assert_eq!(d.feed(&home, Some(home.clone())), None);
+
+        let mut d = NetDebounce::default();
+        assert_eq!(d.feed(&home, None), None);
+        assert_eq!(d.feed(&home, Some(home.clone())), None);
+        assert_eq!(d.feed(&home, Some(home.clone())), Some(home.clone()));
     }
 
     #[tokio::test]

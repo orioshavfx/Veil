@@ -138,21 +138,36 @@ impl AppState {
 fn match_profiles(old: &[Profile], fresh: &[Profile]) -> Vec<Option<usize>> {
     let mut result = vec![None; old.len()];
     let mut taken = vec![false; fresh.len()];
+    // 1. Exact match: same server config and same name.
     for (i, o) in old.iter().enumerate() {
+        if let Some(j) = (0..fresh.len()).find(|&j| !taken[j] && fresh[j].server == o.server && fresh[j].name == o.name) {
+            result[i] = Some(j);
+            taken[j] = true;
+        }
+    }
+    // 2. Same server config (renamed in subscription).
+    for (i, o) in old.iter().enumerate() {
+        if result[i].is_some() {
+            continue;
+        }
         if let Some(j) = (0..fresh.len()).find(|&j| !taken[j] && fresh[j].server == o.server) {
             result[i] = Some(j);
             taken[j] = true;
         }
     }
+    // 3. Same name only when that name is globally unique on both sides.
     for (i, o) in old.iter().enumerate() {
         if result[i].is_some() {
             continue;
         }
-        let olds = old.iter().enumerate().filter(|(k, x)| result[*k].is_none() && x.name == o.name).count();
-        let news: Vec<usize> = (0..fresh.len()).filter(|&j| !taken[j] && fresh[j].name == o.name).collect();
-        if olds == 1 && news.len() == 1 {
-            result[i] = Some(news[0]);
-            taken[news[0]] = true;
+        let old_total = old.iter().filter(|x| x.name == o.name).count();
+        let fresh_total = fresh.iter().filter(|x| x.name == o.name).count();
+        if old_total == 1
+            && fresh_total == 1
+            && let Some(j) = (0..fresh.len()).find(|&j| !taken[j] && fresh[j].name == o.name)
+        {
+            result[i] = Some(j);
+            taken[j] = true;
         }
     }
     result
@@ -386,5 +401,25 @@ mod tests {
         let pinned: Vec<_> = state.profiles.iter().filter(|p| p.pinned).collect();
         assert_eq!(pinned.len(), 1);
         assert!(format!("{:?}", pinned[0].server).contains("a.com"));
+    }
+
+    #[test]
+    fn subscription_refresh_does_not_transfer_pin_to_new_duplicate_name() {
+        let sub = Uuid::new_v4();
+        let mk = |link: &str| {
+            let mut p = parse_link(link).unwrap();
+            p.subscription_id = Some(sub);
+            p
+        };
+        let mut state = AppState::default();
+        let mut a = mk("trojan://a@a.com:443#Germany");
+        a.pinned = true;
+        state.profiles = vec![a, mk("trojan://b@b.com:443#Germany")];
+        // The pinned Germany server disappeared and a different Germany server appeared.
+        state.replace_subscription_profiles(
+            sub,
+            vec![mk("trojan://c@c.com:443#Germany"), mk("trojan://b@b.com:443#Germany")],
+        );
+        assert!(state.profiles.iter().all(|p| !p.pinned));
     }
 }

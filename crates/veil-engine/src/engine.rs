@@ -217,6 +217,12 @@ pub fn note_panic() {
 
 impl Engine {
     pub async fn start(config: EngineConfig) -> Result<Self> {
+        Self::start_with_standby(config, false).await
+    }
+
+    /// Starts the engine, optionally already in standby so no VPN traffic or warm-up
+    /// leaves the machine before the caller turns standby off.
+    pub async fn start_with_standby(config: EngineConfig, standby: bool) -> Result<Self> {
         let outbound: Arc<dyn veil_proto::Outbound> =
             Arc::new(ProxyOutbound::new(config.server.clone()).context("invalid server config")?);
         let rules = Rules::compile(&config.routing, &config.geo_dir).context("invalid routing rules")?;
@@ -225,7 +231,11 @@ impl Engine {
             .with_context(|| format!("cannot listen on {}", config.listen))?;
         let local_addr = listener.local_addr()?;
         let stats = Arc::new(Stats::default());
-        let shared = Arc::new(Shared { router: Router::new(rules, outbound.clone()), stats: stats.clone() });
+        let router = Router::new(rules, outbound.clone());
+        if standby {
+            router.set_standby(true);
+        }
+        let shared = Arc::new(Shared { router, stats: stats.clone() });
         tracing::info!("mixed inbound listening on {local_addr}");
 
         let shared_for_tun = shared.clone();
@@ -262,9 +272,13 @@ impl Engine {
             },
             None => None,
         };
-        // Warm-up starts only after the TUN bypass is installed.
-        let warm_up = tokio::spawn(async move { outbound.warm_up().await });
-        Ok(Self { task, shared: shared_for_engine, tun, stats, local_addr, warm_up: std::sync::Mutex::new(Some(warm_up)) })
+        // Warm-up starts only after the TUN bypass is installed (and never while on standby).
+        let warm_up = if standby {
+            None
+        } else {
+            Some(tokio::spawn(async move { outbound.warm_up().await }))
+        };
+        Ok(Self { task, shared: shared_for_engine, tun, stats, local_addr, warm_up: std::sync::Mutex::new(warm_up) })
     }
 
     /// Switches to another server without dropping the listener or TUN.

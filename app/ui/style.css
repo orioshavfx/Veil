@@ -250,7 +250,11 @@ main { padding: 0 16px 24px; }
   flex: none; width: 24px; height: 24px; border: 0; border-radius: 6px; background: none;
   color: var(--muted); opacity: 0; display: grid; place-items: center;
 }
-.row:hover .icon-btn, .group-head:hover .icon-btn, .icon-btn:focus-visible { opacity: 1; }
+.row .icon-btn, .group-head .icon-btn { pointer-events: none; }
+.row:hover .icon-btn, .group-head:hover .icon-btn, .row.pinned .pin, .icon-btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
 .icon-btn:hover { background: var(--line); }
 .group-head .icon-btn:hover { color: var(--bad); }
 
