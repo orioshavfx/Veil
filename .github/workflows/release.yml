@@ -231,4 +231,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release upload "$TAG" dist/linux/* --clobber
+      - uses: actions/checkout@v4
+          gh release upload "$TAG" dist/linux/* --clobber -R "${GITHUB_REPOSITORY}"
