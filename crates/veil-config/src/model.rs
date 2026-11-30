@@ -70,6 +70,13 @@ pub enum Protocol {
         #[serde(default)]
         obfs_password: Option<String>,
     },
+    /// Outbound SOCKS5 proxy (TCP CONNECT, optional username/password auth).
+    Socks5 {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
 }
 
 fn default_vmess_cipher() -> String {
@@ -84,6 +91,7 @@ impl Protocol {
             Protocol::Trojan { .. } => "trojan",
             Protocol::Shadowsocks { .. } => "shadowsocks",
             Protocol::Hysteria2 { .. } => "hysteria2",
+            Protocol::Socks5 { .. } => "socks5",
         }
     }
 }

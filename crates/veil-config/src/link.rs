@@ -67,6 +67,7 @@ pub fn parse_link(link: &str) -> Result<Profile, LinkError> {
         Some("trojan") => parse_trojan(link),
         Some("ss") => parse_ss(link),
         Some("hysteria2" | "hy2") => parse_hysteria2(link),
+        Some("socks" | "socks5" | "socks5h") => parse_socks5(link),
         Some(other) => Err(LinkError::UnsupportedScheme(other.to_string())),
         None => Err(invalid("missing scheme")),
     }
@@ -232,6 +233,60 @@ fn parse_hysteria2(link: &str) -> Result<Profile, LinkError> {
             insecure: matches!(q.get("insecure").map(String::as_str), Some("1" | "true")),
             pin_sha256,
         }),
+    };
+    Ok(Profile::new(display_name(p.name, &server), server))
+}
+
+/// socks://[user:pass@]host:port[#name] or socks5://[user:pass@]host:port[#name]
+/// Also accepts base64-encoded userinfo (`socks://base64(user:pass)@host:port#name`)
+/// and base64-encoded full authority (`socks://base64(user:pass@host:port)#name`).
+fn parse_socks5(link: &str) -> Result<Profile, LinkError> {
+    let raw_body = link.split_once("://").map_or("", |(_, r)| r);
+    let (body_no_frag, frag) = match raw_body.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (raw_body, None),
+    };
+    let (authority, query_part) = match body_no_frag.split_once('?') {
+        Some((a, q)) => (a.trim_end_matches('/'), Some(q)),
+        None => (body_no_frag.trim_end_matches('/'), None),
+    };
+    let expanded = if !authority.contains('@') && !authority.contains(':') {
+        decode_base64_str(authority).unwrap_or_else(|| authority.to_string())
+    } else {
+        authority.to_string()
+    };
+    let mut normalized = format!("socks5://{expanded}");
+    if let Some(q) = query_part {
+        normalized.push('?');
+        normalized.push_str(q);
+    }
+    if let Some(f) = frag {
+        normalized.push('#');
+        normalized.push_str(f);
+    }
+
+    let url = Url::parse(&normalized).map_err(|e| invalid(e.to_string()))?;
+    let p = split_url(&normalized)?;
+    let (username, password) = if let Some(pw) = url.password() {
+        (Some(pct_decode(url.username())), Some(pct_decode(pw)))
+    } else if !url.username().is_empty() {
+        let raw = pct_decode(url.username());
+        if let Some(decoded) = decode_base64_str(&raw)
+            && let Some((u, pw)) = decoded.split_once(':')
+        {
+            (Some(u.to_string()), Some(pw.to_string()))
+        } else {
+            (Some(raw), None)
+        }
+    } else {
+        (None, None)
+    };
+    let server = ServerConfig {
+        address: p.host,
+        port: p.port,
+        protocol: Protocol::Socks5 { username, password },
+        transport: transport_from_query(&p.query)?,
+        security: security_from_query(&p.query, "none")?,
     };
     Ok(Profile::new(display_name(p.name, &server), server))
 }
@@ -441,6 +496,14 @@ pub fn to_link(profile: &Profile) -> String {
             s.port,
             encode_query(&common_query(s))
         ),
+        Protocol::Socks5 { username, password } => {
+            let auth = match (username, password) {
+                (Some(u), Some(pw)) => format!("{}:{}@", pct_encode(u), pct_encode(pw)),
+                (Some(u), None) => format!("{}@", pct_encode(u)),
+                _ => String::new(),
+            };
+            format!("socks5://{auth}{host}:{}#{name}", s.port)
+        }
         Protocol::Shadowsocks { method, password } => {
             let userinfo = URL_SAFE_NO_PAD.encode(format!("{method}:{password}"));
             format!("ss://{userinfo}@{host}:{}#{name}", s.port)
@@ -614,6 +677,35 @@ mod tests {
         assert!(parse_link(&format!("hy2://u@1.2.3.4:443?pinSHA256={},bad", "a".repeat(64))).is_err());
         assert_eq!(parse_link("hy2://u@a%2Eb:443").unwrap().server.address, "a.b");
         assert_eq!(parse_link(&to_link(&p)).unwrap().server, p.server);
+    }
+
+    #[test]
+    fn socks5_links() {
+        let p = parse_link("Socks://user-193.105.3.4:PassWord123@static.example.io:1337#Example-NL").unwrap();
+        assert_eq!(p.name, "Example-NL");
+        assert_eq!(p.server.address, "static.example.io");
+        assert_eq!(p.server.port, 1337);
+        assert_eq!(
+            p.server.protocol,
+            Protocol::Socks5 {
+                username: Some("user-193.105.3.4".into()),
+                password: Some("PassWord123".into()),
+            }
+        );
+        let again = parse_link(&to_link(&p)).unwrap();
+        assert_eq!(again.server, p.server);
+        assert_eq!(again.name, p.name);
+
+        let no_auth = parse_link("socks5://1.2.3.4:1080#Plain").unwrap();
+        assert_eq!(no_auth.server.protocol, Protocol::Socks5 { username: None, password: None });
+        assert_eq!(parse_link(&to_link(&no_auth)).unwrap().server, no_auth.server);
+
+        let b64_user = STANDARD.encode("alice:s3cr3t");
+        let b64 = parse_link(&format!("socks://{b64_user}@proxy.example.org:1080#B64")).unwrap();
+        assert_eq!(
+            b64.server.protocol,
+            Protocol::Socks5 { username: Some("alice".into()), password: Some("s3cr3t".into()) }
+        );
     }
 
     #[test]

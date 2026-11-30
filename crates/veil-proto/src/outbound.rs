@@ -9,7 +9,7 @@ use crate::reality::{self, RealityParams};
 use crate::shadowsocks::SsClient;
 use crate::stream::unsupported;
 use crate::tls::TlsClient;
-use crate::{Address, BoxStream, trojan, vision, vless, vmess, ws};
+use crate::{Address, BoxStream, socks5, trojan, vision, vless, vmess, ws};
 
 #[async_trait]
 pub trait Outbound: Send + Sync {
@@ -154,6 +154,9 @@ impl Outbound for ProxyOutbound {
             Protocol::Shadowsocks { .. } => Box::new(self.ss.as_ref().unwrap().wrap(stream, dst)),
             Protocol::Vmess { uuid, cipher, .. } => {
                 Box::new(vmess::wrap(stream, uuid, vmess::Security::parse(cipher)?, dst))
+            }
+            Protocol::Socks5 { username, password } => {
+                socks5::connect(stream, username.as_deref(), password.as_deref(), dst).await?
             }
             Protocol::Hysteria2 { .. } => {
                 return Err(io::Error::other("hysteria2 outbound is not initialised"));

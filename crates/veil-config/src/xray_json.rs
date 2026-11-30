@@ -153,6 +153,10 @@ fn outbound(o: &Value) -> Result<ServerConfig, String> {
         "trojan" => Protocol::Trojan {
             password: str_at(user, &["password"]).ok_or("no password")?.to_string(),
         },
+        "socks" => Protocol::Socks5 {
+            username: str_at(user, &["user"]).filter(|s| !s.is_empty()).map(str::to_string),
+            password: str_at(user, &["pass"]).filter(|s| !s.is_empty()).map(str::to_string),
+        },
         "shadowsocks" => Protocol::Shadowsocks {
             method: str_at(user, &["method"]).ok_or("no cipher")?.to_ascii_lowercase(),
             password: str_at(user, &["password"]).ok_or("no password")?.to_string(),

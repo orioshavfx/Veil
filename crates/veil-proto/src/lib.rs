@@ -10,6 +10,7 @@ pub mod outbound;
 pub mod reality;
 pub mod salamander;
 pub mod shadowsocks;
+pub mod socks5;
 pub mod stream;
 pub mod tls;
 pub mod trojan;
