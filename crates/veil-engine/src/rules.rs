@@ -339,10 +339,12 @@ mod tests {
         let steam = crate::process::ProcessInfo {
             pid: 1, exe: "steam_osx".into(), app: Some("Steam".into()),
             path: "/Applications/Steam.app/Contents/MacOS/steam_osx".into(),
+            ancestors: Vec::new(),
         };
         let tg = crate::process::ProcessInfo {
             pid: 2, exe: "Telegram".into(), app: Some("Telegram".into()),
             path: "/Applications/Telegram.app/Contents/MacOS/Telegram".into(),
+            ancestors: Vec::new(),
         };
         let m = |d: &str, p: Option<&crate::process::ProcessInfo>| {
             r.first_match(&Target { domain: Some(d), ips: &[], port: 443, process: p })

@@ -163,7 +163,7 @@ fn cached_description(path: &str) -> Option<String> {
 
 fn info(pid: u32, path: String) -> ProcessInfo {
     let exe = path.rsplit('\\').next().unwrap_or("").to_string();
-    ProcessInfo { pid: pid as i32, exe, app: cached_description(&path), path }
+    ProcessInfo { pid: pid as i32, exe, app: cached_description(&path), path, ancestors: Vec::new() }
 }
 
 pub fn process_info(pid: i32) -> Option<ProcessInfo> {
