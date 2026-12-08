@@ -114,6 +114,34 @@ pub fn process_info(pid: i32) -> Option<ProcessInfo> {
     Some(info_from_path(pid, path))
 }
 
+/// Parent pid of `pid`, from the kernel's BSD info for the process.
+fn parent_pid(pid: i32) -> Option<i32> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size)
+    };
+    (n == size).then_some(info.pbi_ppid as i32)
+}
+
+/// The chain of parents of `pid`, nearest first, up to launchd. Lets an app rule cover the
+/// processes an app starts (a shell and `curl` inside kitty, for example).
+fn ancestors(pid: i32) -> Vec<ProcessInfo> {
+    let mut out = Vec::new();
+    let mut cur = pid;
+    for _ in 0..16 {
+        let Some(ppid) = parent_pid(cur) else { break };
+        if ppid <= 1 || ppid == cur {
+            break;
+        }
+        if let Some(p) = process_info(ppid) {
+            out.push(p);
+        }
+        cur = ppid;
+    }
+    out
+}
+
 /// The process that owns the local socket `local` (the client side of a connection).
 pub fn find(proto: Proto, local: SocketAddr) -> Option<ProcessInfo> {
     let table = match proto {
@@ -121,7 +149,9 @@ pub fn find(proto: Proto, local: SocketAddr) -> Option<ProcessInfo> {
         Proto::Udp => "net.inet.udp.pcblist_n",
     };
     let pid = find_in_table(&sysctl_raw(table)?, local)?;
-    process_info(pid)
+    let mut info = process_info(pid)?;
+    info.ancestors = ancestors(pid);
+    Some(info)
 }
 
 /// Names of running apps (from `.app` bundles).
@@ -203,6 +233,14 @@ mod tests {
         sock.connect("127.0.0.1:9").unwrap();
         let info = find(Proto::Udp, sock.local_addr().unwrap()).expect("own socket not found");
         assert_eq!(info.pid, std::process::id() as i32);
+    }
+
+    /// The test binary runs under a shell (or cargo), so it has at least one real parent.
+    #[test]
+    fn has_parent_chain() {
+        let chain = ancestors(std::process::id() as i32);
+        assert!(!chain.is_empty(), "no parent processes found");
+        assert!(chain.iter().all(|p| p.pid > 1));
     }
 
     #[test]

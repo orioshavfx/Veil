@@ -273,7 +273,7 @@ fn desktop_name_for_exe(exe: &str) -> Option<String> {
 fn info_from_linux_path(pid: i32, path: String) -> ProcessInfo {
     let exe = path.rsplit('/').next().unwrap_or(&path).to_string();
     let app = desktop_name_for_exe(&exe);
-    ProcessInfo { pid, exe, app, path }
+    ProcessInfo { pid, exe, app, path, ancestors: Vec::new() }
 }
 
 static PATHS: Mutex<Option<HashMap<i32, String>>> = Mutex::new(None);

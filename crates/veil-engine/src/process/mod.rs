@@ -208,12 +208,20 @@ pub struct ProcessInfo {
     /// Outermost `.app` bundle name, e.g. `Google Chrome`.
     pub app: Option<String>,
     pub path: String,
+    /// Parent processes, nearest first. Filled in on macOS only, so a rule for an app also
+    /// covers what that app starts (e.g. `curl` run inside kitty).
+    pub ancestors: Vec<ProcessInfo>,
 }
 
 impl ProcessInfo {
-    /// Case-insensitive match against an app name, executable name (with or
-    /// without `.exe`), or path prefix (`/Applications/…`, `C:\Program Files\…`).
+    /// Case-insensitive match against this process or any of its ancestors: an app name,
+    /// an executable name (with or without `.exe`), or a path prefix (`/Applications/…`,
+    /// `C:\Program Files\…`).
     pub fn matches(&self, pattern: &str) -> bool {
+        self.matches_self(pattern) || self.ancestors.iter().any(|a| a.matches_self(pattern))
+    }
+
+    fn matches_self(&self, pattern: &str) -> bool {
         let p = pattern.trim();
         if p.starts_with('/') {
             return self.path.starts_with(p);
@@ -237,7 +245,7 @@ pub(crate) fn info_from_path(pid: i32, path: String) -> ProcessInfo {
         .split('/')
         .find_map(|c| c.strip_suffix(".app"))
         .map(str::to_string);
-    ProcessInfo { pid, exe, app, path }
+    ProcessInfo { pid, exe, app, path, ancestors: Vec::new() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -264,12 +272,34 @@ mod tests {
     }
 
     #[test]
+    fn ancestor_app_matches_child() {
+        let kitty = ProcessInfo {
+            pid: 10, exe: "kitty".into(), app: Some("kitty".into()),
+            path: "/Applications/kitty.app/Contents/MacOS/kitty".into(), ancestors: Vec::new(),
+        };
+        let shell = ProcessInfo {
+            pid: 11, exe: "zsh".into(), app: None, path: "/bin/zsh".into(),
+            ancestors: vec![kitty],
+        };
+        let curl = ProcessInfo {
+            pid: 12, exe: "curl".into(), app: None, path: "/usr/bin/curl".into(),
+            ancestors: vec![shell.clone(), shell.ancestors[0].clone()],
+        };
+        assert!(curl.matches("kitty"));
+        assert!(curl.matches("/Applications/kitty.app"));
+        assert!(curl.matches("curl"));
+        assert!(!curl.matches("Telegram"));
+        assert!(!shell.matches("curl"));
+    }
+
+    #[test]
     fn windows_names() {
         let w = ProcessInfo {
             pid: 3,
             exe: "chrome.exe".into(),
             app: Some("Google Chrome".into()),
             path: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+            ancestors: Vec::new(),
         };
         assert!(w.matches("Google Chrome"));
         assert!(w.matches("chrome"));
