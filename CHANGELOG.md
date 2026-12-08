@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.1
+
+### Fixed
+
+- macOS: an app rule now also covers the processes that app starts. A `kitty` rule matches
+  `curl`, `ssh` and `git` run inside kitty, which previously went direct.
+
 ## 1.1.0
 
 ### Fixed
