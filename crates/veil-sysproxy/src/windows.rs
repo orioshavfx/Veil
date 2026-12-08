@@ -651,6 +651,6 @@ pub fn tun_guard(_pid: u32) -> Result<()> {
     Ok(())
 }
 
-pub fn spawn_proxy_guard(_addr: &str, _backup: &Path) {}
+pub fn spawn_proxy_guard(_addr: &str, _port: u16, _backup: &Path) {}
 
 pub fn proxy_guard(_pid: u32, _addr: &str, _backup: &Path) {}

@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.0
+
+### Fixed
+
+- SOCKS5 links now import: `socks://`, `socks5://` and `socks5h://` links with credentials in
+  any usual form (base64 or percent-encoded, `@` or `:` in the password, IPv6 hosts, credentials
+  in the query, `host:port:user:pass`). A missing port means 1080.
+- Telegram SOCKS5 links (`tg://socks` and `t.me/socks`) are accepted. MTProto `tg://proxy` links
+  are rejected with a clear message, because MTProto is not supported.
+- A single pasted link that cannot be read shows the reason instead of "no supported links found".
+  A Telegram proxy link is no longer sent to the subscription downloader.
+- `socks4://` links are rejected with a clear message.
+
 ## Unreleased
 
 Version 1.0.0-beta.3.
