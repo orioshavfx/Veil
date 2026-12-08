@@ -68,6 +68,9 @@ pub fn parse_link(link: &str) -> Result<Profile, LinkError> {
         Some("ss") => parse_ss(link),
         Some("hysteria2" | "hy2") => parse_hysteria2(link),
         Some("socks" | "socks5" | "socks5h") => parse_socks5(link),
+        Some("tg") => parse_tg_socks(link),
+        Some("http" | "https") if is_telegram_proxy_link(link) => parse_tg_socks(link),
+        Some("socks4" | "socks4a") => Err(invalid("SOCKS4 is not supported, only SOCKS5")),
         Some(other) => Err(LinkError::UnsupportedScheme(other.to_string())),
         None => Err(invalid("missing scheme")),
     }
@@ -237,58 +240,185 @@ fn parse_hysteria2(link: &str) -> Result<Profile, LinkError> {
     Ok(Profile::new(display_name(p.name, &server), server))
 }
 
-/// socks://[user:pass@]host:port[#name] or socks5://[user:pass@]host:port[#name]
-/// Also accepts base64-encoded userinfo (`socks://base64(user:pass)@host:port#name`)
-/// and base64-encoded full authority (`socks://base64(user:pass@host:port)#name`).
+/// socks://[user:pass@]host:port[#name], socks5:// and socks5h:// (any letter case).
+///
+/// Parsed by hand rather than with `Url`, which mangles several of the formats people share:
+/// - base64 userinfo (`socks://base64(user:pass)@host:port#name`), standard or url-safe;
+/// - base64 full authority (`socks://base64(user:pass@host:port)?remarks=name`);
+/// - `host:port:user:pass` with no `@`;
+/// - credentials in the query (`?user=..&pass=..`) and the name in `?remarks=..`.
+/// A missing port means 1080. A raw `@` in the password is fine, the last `@` splits.
 fn parse_socks5(link: &str) -> Result<Profile, LinkError> {
-    let raw_body = link.split_once("://").map_or("", |(_, r)| r);
-    let (body_no_frag, frag) = match raw_body.split_once('#') {
-        Some((b, f)) => (b, Some(f)),
-        None => (raw_body, None),
-    };
-    let (authority, query_part) = match body_no_frag.split_once('?') {
-        Some((a, q)) => (a.trim_end_matches('/'), Some(q)),
-        None => (body_no_frag.trim_end_matches('/'), None),
-    };
-    let expanded = if !authority.contains('@') && !authority.contains(':') {
-        decode_base64_str(authority).unwrap_or_else(|| authority.to_string())
+    let body = link.split_once("://").map_or("", |(_, r)| r);
+    let (body, frag) = body.split_once('#').unwrap_or((body, ""));
+    let (authority, query) = body.split_once('?').unwrap_or((body, ""));
+    let authority = authority.trim_end_matches('/');
+    let q: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    let authority: String = if !authority.contains('@') && !authority.contains(':') {
+        // Only accept a decode that looks like an authority, so a bare hostname that happens
+        // to be valid base64 is not turned into garbage.
+        decode_base64_str(authority)
+            .filter(|d| d.contains(['@', ':']))
+            .unwrap_or_else(|| authority.to_string())
+    } else if !authority.contains('@')
+        && !authority.starts_with('[')
+        && authority.matches(':').count() == 3
+    {
+        // host:port:user:pass. The bracket check keeps `[::1]:1080` out of this branch.
+        let parts: Vec<&str> = authority.split(':').collect();
+        format!("{}:{}@{}:{}", parts[2], parts[3], parts[0], parts[1])
     } else {
         authority.to_string()
     };
-    let mut normalized = format!("socks5://{expanded}");
-    if let Some(q) = query_part {
-        normalized.push('?');
-        normalized.push_str(q);
-    }
-    if let Some(f) = frag {
-        normalized.push('#');
-        normalized.push_str(f);
-    }
 
-    let url = Url::parse(&normalized).map_err(|e| invalid(e.to_string()))?;
-    let p = split_url(&normalized)?;
-    let (username, password) = if let Some(pw) = url.password() {
-        (Some(pct_decode(url.username())), Some(pct_decode(pw)))
-    } else if !url.username().is_empty() {
-        let raw = pct_decode(url.username());
-        if let Some(decoded) = decode_base64_str(&raw)
-            && let Some((u, pw)) = decoded.split_once(':')
-        {
-            (Some(u.to_string()), Some(pw.to_string()))
-        } else {
-            (Some(raw), None)
-        }
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((ui, hp)) => (Some(ui).filter(|u| !u.is_empty()), hp),
+        None => (None, authority.as_str()),
+    };
+    let (username, password) = match userinfo {
+        Some(ui) => parse_socks5_userinfo(ui)?,
+        None => (
+            non_empty(&q, "user").or_else(|| non_empty(&q, "username")),
+            non_empty(&q, "pass").or_else(|| non_empty(&q, "password")),
+        ),
+    };
+    let (host, port) = split_host_port(hostport)?;
+    let server = ServerConfig {
+        address: host,
+        port: port.unwrap_or(1080),
+        protocol: Protocol::Socks5 { username, password },
+        transport: transport_from_query(&q)?,
+        security: security_from_query(&q, "none")?,
+    };
+    let name = pct_decode(frag);
+    let name = if name.is_empty() {
+        non_empty(&q, "remarks")
+            .or_else(|| non_empty(&q, "remark"))
+            .or_else(|| non_empty(&q, "name"))
+            .unwrap_or_default()
     } else {
-        (None, None)
+        name
+    };
+    Ok(Profile::new(display_name(name, &server), server))
+}
+
+/// `user:pass` (percent-encoded), a base64 blob that decodes to `user:pass`, or a bare username.
+fn parse_socks5_userinfo(ui: &str) -> Result<(Option<String>, Option<String>), LinkError> {
+    // Split at the first ':' so a raw ':' inside the password is kept, as the url crate did before.
+    let (user, pass) = if let Some((u, p)) = ui.split_once(':') {
+        (pct_decode(u), Some(pct_decode(p)))
+    } else {
+        let raw = pct_decode(ui);
+        match decode_base64_str(&raw)
+            .and_then(|d| d.split_once(':').map(|(u, p)| (u.to_string(), p.to_string())))
+        {
+            Some((u, p)) => (u, Some(p)),
+            None => (raw, None),
+        }
+    };
+    let user = (!user.is_empty()).then_some(user);
+    let pass = pass.filter(|p| !p.is_empty());
+    Ok((user, pass))
+}
+
+/// `host`, `host:port`, `[v6]` or `[v6]:port`. The port is optional; the caller applies the default.
+fn split_host_port(s: &str) -> Result<(String, Option<u16>), LinkError> {
+    let (host, port) = if let Some(rest) = s.strip_prefix('[') {
+        let (h, after) = rest.split_once(']').ok_or_else(|| invalid("bad host:port"))?;
+        match after.strip_prefix(':') {
+            Some(p) => (h, Some(p)),
+            None if after.is_empty() => (h, None),
+            None => return Err(invalid("bad host:port")),
+        }
+    } else if let Some((h, p)) = s.split_once(':') {
+        if p.contains(':') {
+            return Err(invalid("bad host:port"));
+        }
+        (h, Some(p))
+    } else {
+        (s, None)
+    };
+    let host = pct_decode(host);
+    if host.is_empty() {
+        return Err(invalid("missing host"));
+    }
+    let port = port.map(parse_port).transpose()?;
+    Ok((host, port))
+}
+
+fn parse_port(s: &str) -> Result<u16, LinkError> {
+    match s.parse::<u16>() {
+        Ok(p) if p >= 1 => Ok(p),
+        _ => Err(invalid("bad port")),
+    }
+}
+
+/// Telegram SOCKS5 proxy: `tg://socks?server=..&port=..&user=..&pass=..`, or the same query on
+/// `https://t.me/socks` or `https://telegram.me/socks`. MTProto proxies are not supported.
+fn parse_tg_socks(link: &str) -> Result<Profile, LinkError> {
+    let url = Url::parse(link).map_err(|e| invalid(e.to_string()))?;
+    let host = telegram_host(&url);
+    let action = if url.scheme() == "tg" {
+        host.clone()
+    } else if matches!(host.as_str(), "t.me" | "telegram.me") {
+        url.path().trim_matches('/').to_ascii_lowercase()
+    } else {
+        return Err(invalid("not a Telegram link"));
+    };
+    match action.as_str() {
+        "socks" => {}
+        "proxy" => return Err(invalid("Telegram MTProto proxies are not supported, only tg://socks")),
+        _ => return Err(invalid("not a Telegram SOCKS link")),
+    }
+    let q: HashMap<String, String> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let server_host = non_empty(&q, "server").ok_or_else(|| invalid("missing server"))?;
+    let server_host = server_host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let port = match non_empty(&q, "port") {
+        Some(p) => parse_port(&p)?,
+        None => 1080,
     };
     let server = ServerConfig {
-        address: p.host,
-        port: p.port,
-        protocol: Protocol::Socks5 { username, password },
-        transport: transport_from_query(&p.query)?,
-        security: security_from_query(&p.query, "none")?,
+        address: server_host,
+        port,
+        protocol: Protocol::Socks5 {
+            username: non_empty(&q, "user"),
+            password: non_empty(&q, "pass"),
+        },
+        transport: Transport::Tcp,
+        security: Security::None,
     };
-    Ok(Profile::new(display_name(p.name, &server), server))
+    Ok(Profile::new(display_name(String::new(), &server), server))
+}
+
+fn telegram_host(url: &Url) -> String {
+    url.host_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .trim_start_matches("www.")
+        .to_string()
+}
+
+/// True for `tg://` links and for `t.me` / `telegram.me` links whose path is `/socks` or `/proxy`.
+/// Such links go to the Telegram parser instead of the subscription fetcher.
+pub fn is_telegram_proxy_link(s: &str) -> bool {
+    let s = s.trim();
+    if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("tg://")) {
+        return true;
+    }
+    let Ok(url) = Url::parse(s) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    matches!(telegram_host(&url).as_str(), "t.me" | "telegram.me")
+        && matches!(url.path().trim_matches('/').split('/').next(), Some("socks" | "proxy"))
 }
 
 fn parse_ss(link: &str) -> Result<Profile, LinkError> {
@@ -629,6 +759,7 @@ mod tests {
             format!("vless://{UUID}@[::1]:80?type=ws&path=%2F&security=none#n"),
             "trojan://pw@t.org:443?type=grpc&serviceName=svc#n".to_string(),
             "ss://2022-blake3-aes-128-gcm:a%2Bb%3D@1.2.3.4:443#n".to_string(),
+            "socks5://alice:p%40ss@1.2.3.4:1080#s5".to_string(),
         ];
         for link in links {
             let p = parse_link(&link).unwrap();
@@ -706,6 +837,136 @@ mod tests {
             b64.server.protocol,
             Protocol::Socks5 { username: Some("alice".into()), password: Some("s3cr3t".into()) }
         );
+    }
+
+    #[test]
+    fn socks5_base64_userinfo_with_slash_and_padding() {
+        // base64("u:???") = "dTo/Pz8="; the '/' is part of the blob, not a path separator.
+        let p = parse_link("socks://dTo/Pz8=@h.example:1080#x").unwrap();
+        assert_eq!(
+            p.server.protocol,
+            Protocol::Socks5 { username: Some("u".into()), password: Some("???".into()) }
+        );
+        assert_eq!(p.server.address, "h.example");
+        assert_eq!(p.name, "x");
+    }
+
+    #[test]
+    fn socks5_password_special_chars() {
+        let at = parse_link("socks5://user:p@ss@h:1080").unwrap();
+        assert_eq!(
+            at.server.protocol,
+            Protocol::Socks5 { username: Some("user".into()), password: Some("p@ss".into()) }
+        );
+        assert_eq!(parse_link(&to_link(&at)).unwrap().server, at.server);
+
+        let enc = parse_link("socks5://user:p%40ss%3Aw0rd@h:1080").unwrap();
+        assert_eq!(
+            enc.server.protocol,
+            Protocol::Socks5 { username: Some("user".into()), password: Some("p@ss:w0rd".into()) }
+        );
+        assert_eq!(parse_link(&to_link(&enc)).unwrap().server, enc.server);
+    }
+
+    #[test]
+    fn socks5_ipv6_host() {
+        let p = parse_link("socks5://u:p@[2001:db8::1]:1080#v6").unwrap();
+        assert_eq!(p.server.address, "2001:db8::1");
+        assert_eq!(p.server.port, 1080);
+        assert_eq!(p.name, "v6");
+        assert_eq!(parse_link(&to_link(&p)).unwrap().server, p.server);
+        // Brackets without credentials: the colons inside must not be read as host:port:user:pass.
+        let bare = parse_link("socks5://[::1]:1080").unwrap();
+        assert_eq!((bare.server.address.as_str(), bare.server.port), ("::1", 1080));
+    }
+
+    #[test]
+    fn socks5_missing_port_uses_default() {
+        let p = parse_link("socks5://1.2.3.4#x").unwrap();
+        assert_eq!(p.server.address, "1.2.3.4");
+        assert_eq!(p.server.port, 1080);
+        assert_eq!(p.name, "x");
+    }
+
+    #[test]
+    fn socks5_full_authority_base64_with_remarks() {
+        let want = Protocol::Socks5 { username: Some("alice".into()), password: Some("pw".into()) };
+        let std_link = format!("socks://{}?remarks=Home", STANDARD.encode("alice:pw@1.2.3.4:1080"));
+        let url_link = format!("socks://{}?remarks=Home", URL_SAFE_NO_PAD.encode("alice:pw@1.2.3.4:1080"));
+        for link in [std_link, url_link] {
+            let p = parse_link(&link).unwrap();
+            assert_eq!(p.name, "Home", "{link}");
+            assert_eq!(p.server.address, "1.2.3.4", "{link}");
+            assert_eq!(p.server.port, 1080, "{link}");
+            assert_eq!(p.server.protocol, want, "{link}");
+        }
+    }
+
+    #[test]
+    fn socks5_query_credentials() {
+        let p = parse_link("socks5://1.2.3.4:1080?user=a&pass=b").unwrap();
+        assert_eq!(p.server.address, "1.2.3.4");
+        assert_eq!(p.server.port, 1080);
+        assert_eq!(
+            p.server.protocol,
+            Protocol::Socks5 { username: Some("a".into()), password: Some("b".into()) }
+        );
+    }
+
+    #[test]
+    fn socks5_host_port_user_pass_authority() {
+        let p = parse_link("socks5://1.2.3.4:1080:alice:pw").unwrap();
+        assert_eq!(p.server.address, "1.2.3.4");
+        assert_eq!(p.server.port, 1080);
+        assert_eq!(
+            p.server.protocol,
+            Protocol::Socks5 { username: Some("alice".into()), password: Some("pw".into()) }
+        );
+    }
+
+    #[test]
+    fn socks5h_and_uppercase_schemes() {
+        let p = parse_link("SOCKS5H://a:b@h:1080").unwrap();
+        assert_eq!(
+            p.server.protocol,
+            Protocol::Socks5 { username: Some("a".into()), password: Some("b".into()) }
+        );
+        let q = parse_link("Socks5://h:1080").unwrap();
+        assert_eq!((q.server.address.as_str(), q.server.port), ("h", 1080));
+        assert_eq!(q.server.protocol, Protocol::Socks5 { username: None, password: None });
+    }
+
+    #[test]
+    fn socks5_rejects_bad_input() {
+        for bad in ["socks5://h:0", "socks5://h:70000", "socks5://:1080"] {
+            assert!(parse_link(bad).is_err(), "{bad}");
+        }
+        // A raw ':' in the password is kept, as before.
+        let colon = parse_link("socks5://a:b:c@h:1").unwrap();
+        assert_eq!(
+            colon.server.protocol,
+            Protocol::Socks5 { username: Some("a".into()), password: Some("b:c".into()) }
+        );
+        let e = parse_link("socks4://h:1080").unwrap_err();
+        assert!(e.to_string().contains("SOCKS4"), "{e}");
+    }
+
+    #[test]
+    fn telegram_socks_links() {
+        let tg = parse_link("tg://socks?server=1.2.3.4&port=1080&user=a&pass=b").unwrap();
+        assert_eq!(tg.server.address, "1.2.3.4");
+        assert_eq!(tg.server.port, 1080);
+        assert_eq!(
+            tg.server.protocol,
+            Protocol::Socks5 { username: Some("a".into()), password: Some("b".into()) }
+        );
+        let web = parse_link("https://t.me/socks?server=h.example&port=1080").unwrap();
+        assert_eq!(web.server.address, "h.example");
+        assert_eq!(web.server.port, 1080);
+        assert_eq!(web.server.protocol, Protocol::Socks5 { username: None, password: None });
+        assert!(parse_link("tg://proxy?server=h&port=443&secret=ee").is_err());
+        assert!(is_telegram_proxy_link("tg://socks?server=h"));
+        assert!(!is_telegram_proxy_link("https://example.com/sub"));
     }
 
     #[test]
