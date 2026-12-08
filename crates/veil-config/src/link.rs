@@ -243,10 +243,12 @@ fn parse_hysteria2(link: &str) -> Result<Profile, LinkError> {
 /// socks://[user:pass@]host:port[#name], socks5:// and socks5h:// (any letter case).
 ///
 /// Parsed by hand rather than with `Url`, which mangles several of the formats people share:
+///
 /// - base64 userinfo (`socks://base64(user:pass)@host:port#name`), standard or url-safe;
 /// - base64 full authority (`socks://base64(user:pass@host:port)?remarks=name`);
 /// - `host:port:user:pass` with no `@`;
 /// - credentials in the query (`?user=..&pass=..`) and the name in `?remarks=..`.
+///
 /// A missing port means 1080. A raw `@` in the password is fine, the last `@` splits.
 fn parse_socks5(link: &str) -> Result<Profile, LinkError> {
     let body = link.split_once("://").map_or("", |(_, r)| r);
