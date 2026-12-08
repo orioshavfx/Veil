@@ -8,6 +8,6 @@ pub mod store;
 pub mod subscription;
 pub mod xray_json;
 
-pub use link::{LinkError, parse_link, parse_links, to_link};
+pub use link::{LinkError, is_telegram_proxy_link, parse_link, parse_links, to_link};
 pub use model::*;
 pub use routing::{PRESETS, RouteAction, RoutingConfig, RoutingRule};

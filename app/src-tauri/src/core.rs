@@ -341,7 +341,9 @@ impl Core {
     /// Adds share links, or a subscription when given an http(s) URL.
     pub async fn import(&mut self, input: &str) -> Result<String> {
         let input = input.trim();
-        if input.starts_with("http://") || input.starts_with("https://") {
+        if (input.starts_with("http://") || input.starts_with("https://"))
+            && !veil_config::is_telegram_proxy_link(input)
+        {
             if self.state.subscriptions.iter().any(|s| s.url == input) {
                 bail!("this subscription is already added");
             }
@@ -372,6 +374,13 @@ impl Core {
         } else {
             let profiles = parse_links(input);
             if profiles.is_empty() {
+                // A single line gets its real parse error; several lines keep the generic message.
+                let lines: Vec<&str> = input.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                if let [only] = lines.as_slice()
+                    && let Err(e) = veil_config::parse_link(only)
+                {
+                    bail!("{e}");
+                }
                 bail!("no supported links found");
             }
             let n = profiles.len();
