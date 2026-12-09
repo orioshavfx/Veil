@@ -672,7 +672,9 @@ impl Core {
                 // The helper lost the session (restarted, say): start from scratch.
                 Err(e) => {
                     tracing::warn!("cannot leave standby ({e:#}): starting the tunnel again");
-                    self.disconnect().await;
+                    // Not disconnect(): its Stop would lift the kill switch rules before the new
+                    // Start has put its own in place. Start replaces the rules in one step.
+                    self.drop_tun_locally();
                 }
             },
             Step::Restart => self.disconnect().await,
@@ -943,10 +945,27 @@ impl Core {
         if self.standby_token() != Some(token) {
             return false;
         }
-        tracing::error!("the helper no longer holds the standby: stopping TUN");
-        self.disconnect().await;
-        self.last_error = Some(STANDBY_LOST_MSG.into());
+        // On macOS the kill switch is pf rules in the kernel, and they outlive the helper's
+        // standby. Stop would lift them and send traffic out directly, so with the kill switch
+        // still on they stay, and the user is told that the block holds.
+        if cfg!(target_os = "macos") && self.standby_allowed() {
+            tracing::error!("the helper no longer holds the standby: kill switch rules stay in place");
+            self.drop_tun_locally();
+            self.last_error = Some(KILL_SWITCH_HOLDS_MSG.into());
+        } else {
+            tracing::error!("the helper no longer holds the standby: stopping TUN");
+            self.disconnect().await;
+            self.last_error = Some(STANDBY_LOST_MSG.into());
+        }
         true
+    }
+
+    /// Forgets the TUN connection without telling the helper. Used where the helper already
+    /// dropped its tunnel and the kill switch rules must stay: a helper Stop would lift them.
+    fn drop_tun_locally(&mut self) {
+        self.standby = false;
+        self.conn = None;
+        self.connected_at = None;
     }
 
     /// Active (non-standby) helper TUN session token to watch without holding the core lock.
@@ -965,9 +984,7 @@ impl Core {
         tracing::error!("the TUN helper stopped while connected: disconnecting");
         // Do not call disconnect(): it sends Stop, and Stop lifts the kill switch rules. The
         // helper has already stopped its TUN, and the rules must stay until standby takes over.
-        self.standby = false;
-        self.conn = None;
-        self.connected_at = None;
+        self.drop_tun_locally();
         if self.standby_allowed() {
             self.start_in_standby().await;
         } else {
@@ -1097,6 +1114,9 @@ pub const STANDBY_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "l
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 const STANDBY_LOST_MSG: &str = "Standby ended: the TUN helper stopped. Rule sites are no longer blocked.";
+
+/// The helper lost its standby, but the kill switch rules are still in the packet filter.
+const KILL_SWITCH_HOLDS_MSG: &str = "The VPN connection stopped. The kill switch keeps traffic blocked: connect again, or turn the kill switch off to restore the network.";
 
 /// How often the app asks the helper whether the standby still holds.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
