@@ -74,6 +74,12 @@ pub async fn resolve_server(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
 /// holds the default route, the physical interface can no longer be read from the route.
 static LAST_PHYSICAL: Mutex<Option<Bypass>> = Mutex::new(None);
 
+/// The bypass the kill switch helper uses for its own sockets (its downloads and lookups): the
+/// physical interface, even while a TUN holds the default route. Blocking: it runs `route`.
+pub fn helper_bypass() -> io::Result<Bypass> {
+    physical_for_resolution()
+}
+
 /// The bypass for the helper's own lookups: the current physical one when the default route
 /// shows it, otherwise the one seen last (a TUN is up, and its routes name the tunnel instead).
 fn physical_for_resolution() -> io::Result<Bypass> {

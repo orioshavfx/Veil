@@ -1,6 +1,7 @@
 //! Runs inbounds, routes connections and relays them through outbounds.
 
 mod engine;
+pub mod download;
 pub mod geo;
 pub mod process;
 pub mod inbound;
