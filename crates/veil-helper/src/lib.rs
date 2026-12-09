@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod github;
 pub mod killswitch;
 
 use anyhow::{Context, Result, bail};
@@ -40,7 +41,29 @@ pub enum Request {
         routing: Option<RoutingConfig>,
         geo_dir: PathBuf,
     },
+    /// Stop the tunnel and lift the kill switch (Off). The only request that flushes the rules,
+    /// with a Start without the kill switch.
     Stop,
+    /// Stop the engine and TUN, and keep the kill switch rules as Held (Session to Held).
+    /// Never lifts the rules. Used by quit with "keep block on quit", and by the update restart.
+    Release,
+    /// Arms (`armed: true`) or disarms "block after reboot". Arming resolves `server` over the
+    /// physical interface and writes `killswitch.json` (IPs only); `bundle` is the app bundle the
+    /// app runs from. Disarming deletes the file. Stop does not disarm.
+    Persist {
+        armed: bool,
+        #[serde(default)]
+        server: Option<Box<ServerConfig>>,
+        #[serde(default)]
+        bundle: Option<String>,
+    },
+    /// Allows (`on`) or refuses root TCP/443 to the three GitHub hosts while the block is Held.
+    /// Off by default.
+    GithubDirect { on: bool },
+    /// Downloads a release asset as root from one of the three GitHub hosts (https only), into
+    /// `/Library/Application Support/dev.veil.helper/update/<name>`. Needs [`Request::GithubDirect`]
+    /// on. The helper does not verify the file; the app verifies its signature.
+    FetchGithub { url: String, name: String },
     Status,
     /// Kill switch: `on` keeps TUN, routes and DNS but refuses every connection that would go
     /// through the VPN (and closes those open through it); `off` lets them through again.
@@ -60,6 +83,16 @@ pub struct Status {
     /// The running session is on standby (see [`Request::Standby`]).
     #[serde(default)]
     pub standby: bool,
+    /// The block pf holds: `"off"`, `"session"`, `"held"` or `"boot"`. None from a helper that
+    /// predates the field.
+    #[serde(default)]
+    pub block: Option<String>,
+    /// "Block after reboot" is armed (killswitch.json exists and was accepted).
+    #[serde(default)]
+    pub persist_armed: bool,
+    /// GitHub direct downloads are on (see [`Request::GithubDirect`]).
+    #[serde(default)]
+    pub github_direct: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +100,8 @@ pub struct Status {
 pub enum Response {
     Ok,
     Status(Status),
+    /// A file downloaded by [`Request::FetchGithub`]: its path and size.
+    Fetched { path: String, bytes: u64 },
     Error { message: String },
 }
 
@@ -158,6 +193,45 @@ mod tests {
         // binary, so the app reinstalls it before starting TUN.
         let old: Status = serde_json::from_str(r#"{"version":"0.9.0+1","running":false,"upload":0,"download":0}"#).unwrap();
         assert!(old.binary_hash.is_empty());
+    }
+
+    #[test]
+    fn phase_two_requests_have_their_names() {
+        assert_eq!(serde_json::to_string(&Request::Release).unwrap(), r#"{"cmd":"release"}"#);
+        assert!(matches!(serde_json::from_str(r#"{"cmd":"stop"}"#).unwrap(), Request::Stop));
+        assert!(matches!(serde_json::from_str(r#"{"cmd":"release"}"#).unwrap(), Request::Release));
+        let gh = serde_json::from_str::<Request>(r#"{"cmd":"github_direct","on":true}"#).unwrap();
+        assert!(matches!(gh, Request::GithubDirect { on: true }));
+        let fetch = serde_json::from_str::<Request>(
+            r#"{"cmd":"fetch_github","url":"https://github.com/a/b","name":"x.dmg"}"#,
+        )
+        .unwrap();
+        assert!(matches!(fetch, Request::FetchGithub { ref name, .. } if name == "x.dmg"));
+        // Persist without a server or bundle is a disarm request, which needs armed alone.
+        let off = serde_json::from_str::<Request>(r#"{"cmd":"persist","armed":false}"#).unwrap();
+        assert!(matches!(off, Request::Persist { armed: false, server: None, bundle: None }));
+        let on = serde_json::from_str::<Request>(r#"{"cmd":"persist","armed":true}"#).unwrap();
+        assert!(matches!(on, Request::Persist { armed: true, .. }));
+    }
+
+    #[test]
+    fn fetched_response_names_path_and_bytes() {
+        let r = Response::Fetched { path: "/Library/x/update/a.dmg".into(), bytes: 7 };
+        let text = serde_json::to_string(&r).unwrap();
+        assert_eq!(text, r#"{"result":"fetched","path":"/Library/x/update/a.dmg","bytes":7}"#);
+        assert!(matches!(serde_json::from_str(&text).unwrap(), Response::Fetched { bytes: 7, .. }));
+    }
+
+    #[test]
+    fn status_phase_two_fields_default_for_old_helpers() {
+        let old = r#"{"version":"1.0.0+x","binary_hash":"ab","running":false,"upload":0,"download":0}"#;
+        let s: Status = serde_json::from_str(old).unwrap();
+        assert_eq!(s.block, None);
+        assert!(!s.persist_armed && !s.github_direct);
+        let new = Status { block: Some("held".into()), persist_armed: true, github_direct: true, ..Default::default() };
+        let back: Status = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_eq!(back.block.as_deref(), Some("held"));
+        assert!(back.persist_armed && back.github_direct);
     }
 
     #[test]

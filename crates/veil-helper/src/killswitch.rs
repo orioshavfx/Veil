@@ -1,34 +1,68 @@
 //! Kill switch on macOS, enforced by the packet filter (pf) and not only by the engine.
 //!
-//! While a TUN session runs with the kill switch on, pf blocks every packet except:
-//! loopback, DHCP, the VPN server itself and the TUN device. Unlike the engine's standby,
-//! this keeps holding when the app or the helper dies: the rules stay until an explicit Stop.
+//! The block is rendered by [`render`] (pure) in one of three phases, or it is Off (no rules):
+//! - **Session**: the engine runs. The TUN device passes, and so does the helper's own root
+//!   traffic (`user 0`): direct connections, direct DNS and the connection to the server.
+//! - **Held**: no engine. Root DNS passes so names resolve, and, when the GitHub setting is on,
+//!   root TCP/443 to the three GitHub hosts. Nothing else leaves.
+//! - **Boot**: the server addresses only, no DNS. The first load of a Start (before the TUN
+//!   device exists), and the block restored at boot from `killswitch.json`.
 //!
-//! The rules are plain text built by [`render`]. Only [`apply`], [`flush_or_noop`],
-//! [`problems`] and [`release`] touch the system.
+//! Every phase also passes loopback, AirDrop (awdl0), DHCP and the local network (see [`render`]).
+//! IPv4 and IPv6 multicast (224.0.0.0/4, ff00::/8) are exempt too, so mDNS and printer discovery work.
 //!
-//! Lifecycle of the block, as the helper daemon drives it (daemon_unix.rs):
-//! - **Off**: no rules, the anchor is empty. The start state, and the state after a Stop.
-//! - **Engaged, server only**: the first step of a Start. Only the VPN server endpoints pass.
-//!   The rules change in one load (the anchor is replaced atomically), so there is no gap.
-//! - **Engaged, server and TUN**: once the engine has its TUN device. A second load of the same kind.
-//! - **Replace**: any later change is one load. Open states are killed only where [`state_action`]
-//!   says the new rules no longer allow them.
-//! - **Lift**: only an explicit Stop, or a Start without the kill switch (the app sends it only
-//!   when the setting is off). Both flush the anchor and release the pf reference.
-//!   A dead app, a dead engine, a dead helper or a reboot never lift it.
+//! Transitions (driven by daemon_unix.rs; the decisions are in this file):
+//! - **Start**: Boot (server addresses) → Session, two loads. The first load never leaves a gap.
+//! - **Release**, the watcher (client exit, engine death) and a failed TUN: Session → Held. Never Off.
+//! - **Stop**, the explicit request only: → Off, the anchor is flushed and the pf reference released.
+//!   Also a Start without the kill switch (the app sends it only when the setting is off).
+//! - **Boot**: [`boot_plan`] decides from the kernel anchor and `killswitch.json`.
 //! - **Repair**: the watchdog re-applies the same rules when pf was disabled, the main ruleset no
-//!   longer names the anchor, or the anchor differs from what was loaded. It never flushes states.
+//!   longer names the anchor, or the anchor differs from what was loaded.
+//!
+//! A dead app, a dead engine, a dead helper or a reboot never lift the rules. Only Stop does.
+//! Open states are killed only where [`state_action`] says the new rules no longer allow them.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
 
 /// The pf anchor Veil owns. Nothing else is written to it.
 pub const ANCHOR: &str = "dev.veil";
 
 /// Directory on the system volume where the helper keeps its generated files (root only).
 #[cfg(target_os = "macos")]
-const STATE_DIR: &str = "/Library/Application Support/dev.veil.helper";
+pub const STATE_DIR: &str = "/Library/Application Support/dev.veil.helper";
+#[cfg(not(target_os = "macos"))]
+pub const STATE_DIR: &str = "/var/lib/veil-helper";
+
+/// The cache of server addresses for "block after reboot", inside [`STATE_DIR`].
+const PERSIST_FILE: &str = "killswitch.json";
+
+/// The three modes that together let the app read a GitHub download and keep everything else private:
+/// - [`STATE_DIR_MODE`] 0711, root owned: other users may traverse the directory by name (so
+///   `update/` is reachable) but cannot list it. Nothing in it is readable through this mode.
+/// - [`UPDATE_DIR_MODE`] 0755, root owned: holds only the file of the current GitHub download.
+/// - [`PERSIST_FILE_MODE`] 0600, root owned: killswitch.json. The DNS backup is 0600 too.
+/// - [`UPDATE_FILE_MODE`] 0644: the downloaded file inside `update/`, readable by the app.
+///
+/// The geo staging directory inside the state directory stays 0700.
+pub const STATE_DIR_MODE: u32 = 0o711;
+pub const UPDATE_DIR_MODE: u32 = 0o755;
+pub const UPDATE_FILE_MODE: u32 = 0o644;
+pub const PERSIST_FILE_MODE: u32 = 0o600;
+
+/// Local networks that stay reachable in every phase: RFC 1918, link-local IPv4.
+const LAN_V4: &str = "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16";
+/// IPv6 link-local unicast.
+const LAN_V6: &str = "fe80::/10";
+/// IPv6 multicast (neighbour discovery, mDNS and the like).
+const MULTICAST_V6: &str = "ff00::/8";
+/// IPv4 multicast (mDNS, SSDP, printer discovery).
+const MULTICAST_V4: &str = "224.0.0.0/4";
 
 /// True for a name pf can take in a rule: `utunN` only, so nothing from the outside
 /// can be spliced into the ruleset.
@@ -36,74 +70,136 @@ pub fn valid_tun_name(name: &str) -> bool {
     name.strip_prefix("utun").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Which rules are in force. The phase decides what the engine may do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Phase {
+    /// Server addresses, LAN and loopback only. No DNS for the helper.
+    Boot,
+    /// No engine: root DNS and, if enabled, the GitHub hosts.
+    Held,
+    /// The engine runs on this TUN device.
+    Session { tun: String },
+}
+
+impl Phase {
+    /// The name the helper reports in `Status.block`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Phase::Boot => "boot",
+            Phase::Held => "held",
+            Phase::Session { .. } => "session",
+        }
+    }
+}
+
 /// What the rules let through, one item each. Comparing two sets tells what a change removes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Allow {
-    /// The VPN server, by address and port.
+    /// A VPN server, by address and port.
     Endpoint(IpAddr, u16),
-    /// The TUN device, by name.
+    /// The TUN device, by name (Session only).
     Tun(String),
     /// The physical gateway, for unicast DHCP renewals.
     Gateway(Ipv4Addr),
+    /// Every root connection (Session only): the engine's direct traffic and direct DNS.
+    RootAll,
+    /// Root DNS on port 53 (Held only), so the helper can resolve names without a tunnel.
+    RootDns,
+    /// A GitHub address for root TCP/443 (Held only, and only with the GitHub setting on).
+    Github(IpAddr),
 }
 
-/// The rules of one engaged block.
+/// The rules of one block, and the anchor as pf reported it after they were loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Engaged {
+    pub phase: Phase,
     pub servers: Vec<(IpAddr, u16)>,
-    pub tun: Option<String>,
+    /// The physical gateway, kept for the DHCP rule while a TUN holds the default route.
     pub gateway: Option<Ipv4Addr>,
+    /// GitHub addresses for root TCP/443. Empty unless the phase is Held.
+    pub github: Vec<IpAddr>,
     /// The anchor as pf reported it right after the rules were loaded. The watchdog compares
     /// the live anchor with this text. Empty until the rules are loaded.
     pub loaded: String,
 }
 
 impl Engaged {
-    pub fn new(servers: Vec<(IpAddr, u16)>, tun: Option<String>, gateway: Option<Ipv4Addr>) -> Self {
-        Self { servers, tun, gateway, loaded: String::new() }
+    /// A block with these rules. `github` is kept only for the Held phase.
+    pub fn new(phase: Phase, servers: Vec<(IpAddr, u16)>, gateway: Option<Ipv4Addr>, github: Vec<IpAddr>) -> Self {
+        let github = if phase == Phase::Held { github } else { Vec::new() };
+        Self { phase, servers, gateway, github, loaded: String::new() }
     }
 
     /// The items these rules let through.
     pub fn allowed(&self) -> BTreeSet<Allow> {
         let mut set: BTreeSet<Allow> = self.servers.iter().map(|(ip, port)| Allow::Endpoint(*ip, *port)).collect();
-        if let Some(tun) = &self.tun {
-            set.insert(Allow::Tun(tun.clone()));
-        }
         if let Some(gw) = self.gateway {
             set.insert(Allow::Gateway(gw));
+        }
+        match &self.phase {
+            Phase::Boot => {}
+            Phase::Session { tun } => {
+                set.insert(Allow::Tun(tun.clone()));
+                set.insert(Allow::RootAll);
+            }
+            Phase::Held => {
+                set.insert(Allow::RootDns);
+                set.extend(self.github.iter().map(|ip| Allow::Github(*ip)));
+            }
         }
         set
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn rules(&self) -> String {
-        render(&self.servers, self.tun.as_deref(), self.gateway)
+        render(self)
     }
 }
 
-/// The anchor's rules. pf takes the first rule that matches, and every pass rule here is
-/// `quick`, so the order is the policy: loopback and DHCP first, then the VPN server, then the
-/// TUN device, and the catch-all block last. `tun` is `None` before the TUN device exists: then
-/// only the VPN server is reachable, so the engine can connect, and nothing else leaves the machine.
-pub fn render(servers: &[(IpAddr, u16)], tun: Option<&str>, gateway: Option<Ipv4Addr>) -> String {
-    let mut r =
-        String::from("# Veil kill switch (generated). The first matching rule decides; the last rule blocks.\n");
+/// The anchor's rules for one block. pf takes the first rule that matches, and every pass rule
+/// here is `quick`, so the order is the policy: loopback, AirDrop, DHCP, the local network, the
+/// servers, the phase's own rules, and the catch-all block last.
+///
+/// Malformed input cannot add a rule: a TUN name that is not `utunN` gets no TUN rules at all.
+pub fn render(e: &Engaged) -> String {
+    let mut r = String::from("# Veil kill switch (generated). The first matching rule decides; the last rule blocks.\n");
+    // Every phase.
     r.push_str("pass quick on lo0 all\n");
-    // DHCP client traffic only: lease requests and rebinds to broadcast, renewals to the gateway
-    // when it is known. Any other UDP between ports 67 and 68 stays blocked.
+    r.push_str("pass quick on awdl0 all keep state\n");
+    // DHCP client traffic only: lease requests to broadcast, renewals to the gateway when known.
     r.push_str("pass out quick inet proto udp from any port 68 to 255.255.255.255 port 67 keep state\n");
-    if let Some(gw) = gateway {
+    if let Some(gw) = e.gateway {
         r.push_str(&format!("pass out quick inet proto udp from any port 68 to {gw} port 67 keep state\n"));
     }
     r.push_str("pass in quick inet proto udp from any port 67 to any port 68 keep state\n");
-    for (ip, port) in servers {
+    // The local network, both ways. Inbound IPv6 multicast is addressed to the group, not to us.
+    r.push_str(&format!("pass out quick inet to {{ {LAN_V4} }} keep state\n"));
+    r.push_str(&format!("pass in quick inet from {{ {LAN_V4} }} keep state\n"));
+    r.push_str(&format!("pass out quick inet6 to {{ {LAN_V6} {MULTICAST_V6} }} keep state\n"));
+    r.push_str(&format!("pass in quick inet6 from {{ {LAN_V6} }} keep state\n"));
+    r.push_str(&format!("pass in quick inet6 to {{ {MULTICAST_V6} }} keep state\n"));
+    r.push_str(&format!("pass out quick inet to {{ {MULTICAST_V4} }} keep state\n"));
+    r.push_str(&format!("pass in quick inet to {{ {MULTICAST_V4} }} keep state\n"));
+    for (ip, port) in &e.servers {
         let family = if ip.is_ipv4() { "inet" } else { "inet6" };
         r.push_str(&format!("pass out quick {family} proto {{ tcp udp }} to {ip} port {port} keep state\n"));
     }
-    if let Some(tun) = tun {
-        debug_assert!(valid_tun_name(tun));
-        r.push_str(&format!("pass out quick on {tun} all keep state\n"));
-        r.push_str(&format!("pass in quick on {tun} all keep state\n"));
+    match &e.phase {
+        Phase::Boot => {}
+        Phase::Session { tun } => {
+            if valid_tun_name(tun) {
+                r.push_str(&format!("pass out quick on {tun} all keep state\n"));
+                r.push_str(&format!("pass in quick on {tun} all keep state\n"));
+            }
+            r.push_str("pass out quick proto { tcp udp } all user 0 keep state\n");
+        }
+        Phase::Held => {
+            r.push_str("pass out quick proto { tcp udp } to any port 53 user 0 keep state\n");
+            for ip in &e.github {
+                let family = if ip.is_ipv4() { "inet" } else { "inet6" };
+                r.push_str(&format!("pass out quick {family} proto tcp to {ip} port 443 user 0 keep state\n"));
+            }
+        }
     }
     r.push_str("block drop quick all\n");
     r
@@ -119,7 +215,6 @@ fn anchor_reference() -> String {
 /// before the first filter `anchor` line, so Veil's rules are evaluated before Apple's anchors.
 /// Translation rules (`nat-anchor`, `rdr-anchor`) stay before it, as pfctl requires. The
 /// reference is added once; if `base` already names the anchor, it is returned unchanged.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn render_main(base: &str) -> String {
     let named = format!("anchor \"{ANCHOR}\"");
     if base.lines().any(|l| l.trim_start().starts_with(&named)) {
@@ -190,11 +285,11 @@ pub fn is_usable(ip: IpAddr) -> bool {
 /// connection the new rules no longer allow must be killed explicitly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateAction {
-    /// Kill every state. Used when the block goes from nothing to something (connections opened
-    /// before it were never checked by it), and when the TUN device goes away.
+    /// Kill every state. Used when the block goes from nothing to something, when the TUN device
+    /// goes away, and when root's direct access or root DNS is withdrawn (Session to Held, Held to Boot).
     FlushAll,
-    /// Kill the states to and from these hosts only. Used when a server or gateway is no longer
-    /// allowed; the tunnel's other connections are left alone.
+    /// Kill the states to and from these hosts only. Used when a server, gateway or GitHub address
+    /// is no longer allowed; the tunnel's other connections are left alone.
     KillHosts(Vec<IpAddr>),
     /// Nothing that was allowed is removed: flush nothing.
     Keep,
@@ -202,14 +297,14 @@ pub enum StateAction {
 
 /// Decides [`StateAction`] for a change from `old` rules (None when no block was engaged by this
 /// helper) to `new` rules. The rule is "flush only when the rules become stricter": adding an item
-/// (a TUN device, a second server) keeps everything open. Removing one kills what it allowed.
+/// keeps everything open. Removing one kills what it allowed.
 pub fn state_action(old: Option<&BTreeSet<Allow>>, new: &BTreeSet<Allow>) -> StateAction {
     let Some(old) = old else { return StateAction::FlushAll };
     let removed: Vec<&Allow> = old.difference(new).collect();
     if removed.is_empty() {
         return StateAction::Keep;
     }
-    if removed.iter().any(|a| matches!(a, Allow::Tun(_))) {
+    if removed.iter().any(|a| matches!(a, Allow::Tun(_) | Allow::RootAll | Allow::RootDns)) {
         return StateAction::FlushAll;
     }
     let still_allowed: BTreeSet<IpAddr> = new.iter().filter_map(host_of).collect();
@@ -222,10 +317,122 @@ pub fn state_action(old: Option<&BTreeSet<Allow>>, new: &BTreeSet<Allow>) -> Sta
 
 fn host_of(a: &Allow) -> Option<IpAddr> {
     match a {
-        Allow::Endpoint(ip, _) => Some(*ip),
+        Allow::Endpoint(ip, _) | Allow::Github(ip) => Some(*ip),
         Allow::Gateway(gw) => Some(IpAddr::V4(*gw)),
-        Allow::Tun(_) => None,
+        Allow::Tun(_) | Allow::RootAll | Allow::RootDns => None,
     }
+}
+
+/// The server addresses saved for "block after reboot": the cache the helper keeps in
+/// `killswitch.json`. IPs only, no host names, no credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistFile {
+    pub ips: Vec<IpAddr>,
+    pub port: u16,
+    /// The app bundle the app runs from. At boot the block is skipped when it is gone.
+    pub bundle: String,
+}
+
+impl PersistFile {
+    /// The file for these endpoints. None when there are none, or they do not share one port.
+    pub fn from_endpoints(endpoints: &[(IpAddr, u16)], bundle: String) -> Option<Self> {
+        let port = endpoints.first()?.1;
+        if endpoints.iter().any(|(_, p)| *p != port) {
+            return None;
+        }
+        Some(Self { ips: endpoints.iter().map(|(ip, _)| *ip).collect(), port, bundle })
+    }
+
+    pub fn endpoints(&self) -> Vec<(IpAddr, u16)> {
+        self.ips.iter().map(|ip| (*ip, self.port)).collect()
+    }
+
+    /// Checks what [`parse_persist`] must refuse: no usable address, port 0, a bundle path that is not absolute.
+    fn is_valid(&self) -> bool {
+        !self.ips.is_empty()
+            && self.ips.iter().all(|ip| is_usable(*ip))
+            && self.port != 0
+            && Path::new(&self.bundle).is_absolute()
+    }
+}
+
+/// What the cache file says. `Corrupt` covers unreadable, wrong owner or mode, unknown JSON and
+/// invalid values alike: the boot block then fails closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Persisted {
+    Absent,
+    Armed(PersistFile),
+    Corrupt,
+}
+
+/// Reads the text of `killswitch.json`. Anything that does not parse to a valid file is corrupt.
+pub fn parse_persist(text: &str) -> Persisted {
+    match serde_json::from_str::<PersistFile>(text) {
+        Ok(f) if f.is_valid() => Persisted::Armed(f),
+        _ => Persisted::Corrupt,
+    }
+}
+
+/// What the helper does at start, from the kernel anchor and the cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootPlan {
+    /// Nothing armed and no rules in the kernel: nothing to restore.
+    Nothing,
+    /// The kernel still holds rules (the helper restarted, the Mac did not): keep them, as Held.
+    Adopt(Vec<(IpAddr, u16)>),
+    /// Armed: block from the cached servers only (phase Boot). Empty when the cache is corrupt.
+    Boot(Vec<(IpAddr, u16)>),
+    /// Armed, but the app bundle is gone: remove the cache and block nothing.
+    Forget,
+}
+
+/// The table for start-up. `kernel` is the anchor text pf holds now (empty after a reboot),
+/// `file` what `killswitch.json` says, and `bundle_exists` whether the app it names is still there.
+pub fn boot_plan(kernel: &str, file: &Persisted, bundle_exists: bool) -> BootPlan {
+    if !kernel.trim().is_empty() {
+        let servers = match file {
+            Persisted::Armed(f) => f.endpoints(),
+            _ => servers_in_anchor(kernel),
+        };
+        return BootPlan::Adopt(servers);
+    }
+    match file {
+        Persisted::Absent => BootPlan::Nothing,
+        Persisted::Corrupt => BootPlan::Boot(Vec::new()),
+        Persisted::Armed(f) if bundle_exists => BootPlan::Boot(f.endpoints()),
+        Persisted::Armed(_) => BootPlan::Forget,
+    }
+}
+
+/// The server endpoints that an anchor's text lets through (`pass ... proto { tcp udp } to IP port N`).
+/// Used only when the cache is not usable and the kernel still holds the rules.
+pub fn servers_in_anchor(text: &str) -> Vec<(IpAddr, u16)> {
+    let mut out: Vec<(IpAddr, u16)> = Vec::new();
+    for line in text.lines() {
+        // pf may print the braces as written or split them into one rule per protocol.
+        let is_server_line = line.contains("proto { tcp udp }") || line.contains("proto tcp") || line.contains("proto udp");
+        // DHCP rules constrain the source port; the server rules do not.
+        if !is_server_line || line.contains(" user ") || line.contains("from any port") {
+            continue;
+        }
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        let Some(i) = toks.iter().position(|t| *t == "to") else { continue };
+        let Some(ip) = toks.get(i + 1).and_then(|t| t.parse::<IpAddr>().ok()) else { continue };
+        let mut j = i + 2;
+        if toks.get(j) != Some(&"port") {
+            continue;
+        }
+        j += 1;
+        if toks.get(j) == Some(&"=") {
+            j += 1;
+        }
+        let Some(port) = toks.get(j).and_then(|t| t.parse::<u16>().ok()) else { continue };
+        if port == 67 || port == 68 || !is_usable(ip) || out.iter().any(|(o, p)| *o == ip && *p == port) {
+            continue;
+        }
+        out.push((ip, port));
+    }
+    out
 }
 
 /// Interface the kernel uses to reach an address: after TUN starts, `utunN` for the internet.
@@ -307,12 +514,11 @@ pub fn release(token: String) {
 #[cfg(not(target_os = "macos"))]
 pub fn release(_token: String) {}
 
-#[cfg(target_os = "macos")]
+/// Creates the state directory and sets [`STATE_DIR_MODE`] (see the comment on that constant).
 fn prepare_state_dir() -> anyhow::Result<()> {
-    use anyhow::Context;
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(STATE_DIR).context("create kill switch state dir")?;
-    std::fs::set_permissions(STATE_DIR, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::set_permissions(STATE_DIR, std::fs::Permissions::from_mode(STATE_DIR_MODE))?;
     Ok(())
 }
 
@@ -392,6 +598,17 @@ pub fn apply(token: Option<String>, _next: Engaged, _action: &StateAction) -> Ap
     Applied { token, rules: None, error: Some(anyhow::anyhow!("the packet filter is only available on macOS")) }
 }
 
+/// The anchor as pf holds it now, empty when there is none (or pf cannot say).
+#[cfg(target_os = "macos")]
+pub fn kernel_anchor() -> String {
+    pfctl(&["-a", ANCHOR, "-sr"]).unwrap_or_default()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn kernel_anchor() -> String {
+    String::new()
+}
+
 /// What is wrong with the rules in pf, if anything, read without changing anything. Empty when
 /// all is well: pf is enabled, the main ruleset names the anchor, and the anchor is what was loaded.
 #[cfg(target_os = "macos")]
@@ -429,6 +646,12 @@ pub fn current_tun() -> Option<String> {
     tun_interface(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Interface pf passes for the TUN device. Off macOS there is no packet filter, so there is no TUN to put in rules.
+#[cfg(not(target_os = "macos"))]
+pub fn current_tun() -> Option<String> {
+    None
+}
+
 /// The physical gateway the kernel would use now, or None while a TUN holds the default route.
 #[cfg(target_os = "macos")]
 pub fn current_gateway() -> Option<Ipv4Addr> {
@@ -456,19 +679,61 @@ pub async fn flush_or_noop() -> anyhow::Result<()> {
     .await?
 }
 
-/// Interface pf passes for the TUN device. Off macOS there is no packet filter, so there is no TUN to put in rules.
-#[cfg(not(target_os = "macos"))]
-pub fn current_tun() -> Option<String> {
-    None
+/// Path of the cache file (root only).
+pub fn persist_path() -> String {
+    format!("{STATE_DIR}/{PERSIST_FILE}")
 }
 
-#[cfg(target_os = "macos")]
+/// Reads the cache file as root would trust it: a regular file owned by root with mode 0600.
+/// Anything else that exists is corrupt, not absent.
+pub fn read_persist() -> Persisted {
+    use std::os::unix::fs::MetadataExt;
+    let path = persist_path();
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Persisted::Absent,
+        Err(_) => return Persisted::Corrupt,
+    };
+    if !meta.file_type().is_file() || meta.uid() != 0 || meta.mode() & 0o777 != 0o600 {
+        return Persisted::Corrupt;
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse_persist(&text),
+        Err(_) => Persisted::Corrupt,
+    }
+}
+
+/// Writes the cache file: mode 0600 inside the 0700 state directory, replaced atomically.
+pub fn write_persist(file: &PersistFile) -> anyhow::Result<()> {
+    let json = serde_json::to_string(file)?;
+    prepare_state_dir()?;
+    write_root_file(&persist_path(), &json)
+}
+
+/// Removes the cache file (disarms "block after reboot"). A missing file is not an error.
+pub fn remove_persist() -> anyhow::Result<()> {
+    match std::fs::remove_file(persist_path()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).context("remove killswitch.json"),
+    }
+}
+
+/// Rewrites the cache with new endpoints, keeping its bundle, when the setting is armed.
+/// Returns whether it was armed.
+pub fn refresh_persist(endpoints: &[(IpAddr, u16)]) -> anyhow::Result<bool> {
+    let Persisted::Armed(old) = read_persist() else { return Ok(false) };
+    let file = PersistFile::from_endpoints(endpoints, old.bundle).context("no endpoints to remember")?;
+    write_persist(&file)?;
+    Ok(true)
+}
+
 fn write_root_file(path: &str, content: &str) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::os::unix::fs::PermissionsExt;
     let tmp = format!("{path}.tmp");
     std::fs::write(&tmp, content).with_context(|| format!("write {tmp}"))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(PERSIST_FILE_MODE))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replace {path}"))?;
     Ok(())
 }
@@ -486,52 +751,115 @@ mod tests {
         r.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).collect()
     }
 
+    fn engaged(phase: Phase, servers: Vec<(IpAddr, u16)>) -> Engaged {
+        Engaged::new(phase, servers, None, Vec::new())
+    }
+
+    fn set(items: &[Allow]) -> BTreeSet<Allow> {
+        items.iter().cloned().collect()
+    }
+
     #[test]
-    fn blocks_everything_except_server_and_tun() {
-        let r = render(&[(ip("203.0.113.7"), 443)], Some("utun4"), None);
+    fn session_passes_tun_and_root_and_blocks_the_rest() {
+        let r = render(&engaged(Phase::Session { tun: "utun4".into() }, vec![(ip("203.0.113.7"), 443)]));
         assert!(r.contains("pass out quick inet proto { tcp udp } to 203.0.113.7 port 443 keep state"));
         assert!(r.contains("pass out quick on utun4 all keep state"));
+        assert!(r.contains("pass in quick on utun4 all keep state"));
+        assert!(r.contains("pass out quick proto { tcp udp } all user 0 keep state"));
+        assert!(!r.contains("port 53 user 0"), "root DNS is a Held rule only");
         assert!(r.contains("pass quick on lo0 all"));
         // The catch-all block comes last, so every pass rule above it wins.
-        let block = r.find("block drop quick all").unwrap();
-        assert!(block > r.find("pass out quick on utun4").unwrap());
+        assert!(r.find("block drop quick all").unwrap() > r.find("pass out quick on utun4").unwrap());
         assert_eq!(r.matches("block drop").count(), 1);
     }
 
     #[test]
-    fn block_is_quick_and_the_last_rule() {
-        for tun in [None, Some("utun4")] {
-            let r = render(&[(ip("2001:db8::1"), 1080)], tun, Some(Ipv4Addr::new(192, 168, 1, 1)));
-            let rules = rule_lines(&r);
-            assert_eq!(*rules.last().unwrap(), "block drop quick all");
-            // Every rule is quick, so the first match is final.
-            assert!(rules.iter().all(|l| l.contains(" quick ")), "{rules:?}");
-            // Only the block is a block.
-            assert_eq!(rules.iter().filter(|l| l.starts_with("block")).count(), 1);
-        }
+    fn held_allows_only_root_dns_and_github_hosts() {
+        let gh = vec![ip("140.82.112.3"), ip("2606:50c0::1")];
+        let e = Engaged::new(Phase::Held, vec![(ip("203.0.113.7"), 443)], None, gh);
+        let r = render(&e);
+        assert!(r.contains("pass out quick proto { tcp udp } to any port 53 user 0 keep state"));
+        assert!(r.contains("pass out quick inet proto tcp to 140.82.112.3 port 443 user 0 keep state"));
+        assert!(r.contains("pass out quick inet6 proto tcp to 2606:50c0::1 port 443 user 0 keep state"));
+        assert!(!r.contains("utun"), "no tunnel in Held");
+        assert!(!r.lines().any(|l| l.contains("proto { tcp udp } all user 0")), "no general root pass in Held");
     }
 
     #[test]
-    fn before_tun_only_the_server_is_reachable() {
-        let r = render(&[(ip("2001:db8::1"), 1080)], None, None);
-        assert!(r.contains("pass out quick inet6 proto { tcp udp } to 2001:db8::1 port 1080 keep state"));
+    fn held_without_github_setting_has_no_table_rules() {
+        let r = render(&engaged(Phase::Held, vec![(ip("203.0.113.7"), 443)]));
+        assert!(!r.contains("port 443 user 0"));
+        assert!(r.contains("port 53 user 0"));
+    }
+
+    #[test]
+    fn github_addresses_are_kept_only_for_held() {
+        let gh = vec![ip("140.82.112.3")];
+        let session = Engaged::new(Phase::Session { tun: "utun4".into() }, vec![], None, gh.clone());
+        assert!(session.github.is_empty());
+        assert!(!render(&session).contains("port 443 user 0"));
+        assert!(!session.allowed().iter().any(|a| matches!(a, Allow::Github(_))));
+    }
+
+    #[test]
+    fn boot_has_servers_and_lan_only() {
+        let r = render(&engaged(Phase::Boot, vec![(ip("203.0.113.7"), 443)]));
+        assert!(r.contains("pass out quick inet proto { tcp udp } to 203.0.113.7 port 443 keep state"));
+        assert!(!r.contains("port 53"), "no root DNS at boot");
+        assert!(!r.contains("user 0"));
         assert!(!r.contains("utun"));
         assert!(r.ends_with("block drop quick all\n"));
     }
 
     #[test]
-    fn dhcp_is_limited_to_broadcast_and_the_gateway() {
-        let gw = Ipv4Addr::new(192, 168, 1, 1);
-        let r = render(&[], None, Some(gw));
-        assert!(r.contains("pass out quick inet proto udp from any port 68 to 255.255.255.255 port 67 keep state"));
-        assert!(r.contains("pass out quick inet proto udp from any port 68 to 192.168.1.1 port 67 keep state"));
-        // Without a known gateway, only the broadcast rule is there (lease rebinds still work).
-        let no_gw = render(&[], None, None);
-        assert!(no_gw.contains("to 255.255.255.255 port 67"));
-        assert!(!no_gw.contains("port 68 to 192.168."));
-        // No rule lets arbitrary UDP between ports 67 and 68 out.
-        assert!(!r.contains("from any port 68 to any"));
-        assert!(!no_gw.contains("from any port 68 to any"));
+    fn every_phase_has_the_common_part_and_the_block_last() {
+        let gw = Some(Ipv4Addr::new(192, 168, 1, 1));
+        let phases = [
+            Engaged::new(Phase::Boot, vec![(ip("2001:db8::1"), 1080)], gw, vec![]),
+            Engaged::new(Phase::Held, vec![(ip("2001:db8::1"), 1080)], gw, vec![ip("140.82.112.3")]),
+            Engaged::new(Phase::Session { tun: "utun4".into() }, vec![(ip("2001:db8::1"), 1080)], gw, vec![]),
+        ];
+        for e in &phases {
+            let r = render(e);
+            let rules = rule_lines(&r);
+            assert_eq!(*rules.last().unwrap(), "block drop quick all", "{r}");
+            assert!(rules.iter().all(|l| l.contains(" quick ")), "{rules:?}");
+            assert_eq!(rules.iter().filter(|l| l.starts_with("block")).count(), 1);
+            assert!(r.contains("pass quick on lo0 all"));
+            assert!(r.contains("pass quick on awdl0 all keep state"));
+            assert!(r.contains("to { 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 } keep state"));
+            assert!(r.contains("pass out quick inet6 to { fe80::/10 ff00::/8 } keep state"));
+            assert!(r.contains("pass in quick inet6 to { ff00::/8 } keep state"));
+            assert!(r.contains("pass out quick inet to { 224.0.0.0/4 } keep state"), "{r}");
+            assert!(r.contains("pass in quick inet to { 224.0.0.0/4 } keep state"), "{r}");
+            assert!(r.contains("pass out quick inet proto udp from any port 68 to 192.168.1.1 port 67 keep state"));
+            assert!(r.contains("pass out quick inet6 proto { tcp udp } to 2001:db8::1 port 1080 keep state"));
+        }
+    }
+
+    #[test]
+    fn rules_do_not_pass_root_outside_session() {
+        for e in [
+            engaged(Phase::Boot, vec![]),
+            Engaged::new(Phase::Held, vec![], None, vec![ip("140.82.112.3")]),
+        ] {
+            assert!(!render(&e).contains("all user 0"), "{:?}", e.phase);
+        }
+    }
+
+    #[test]
+    fn malformed_tun_name_gets_no_tun_rules() {
+        let r = render(&engaged(Phase::Session { tun: "utun0 all\npass".into() }, vec![]));
+        assert!(!r.contains("utun"), "{r}");
+        assert!(r.ends_with("block drop quick all\n"));
+    }
+
+    #[test]
+    fn server_list_renders_only_the_listed_addresses_in_each_phase() {
+        for phase in [Phase::Boot, Phase::Held, Phase::Session { tun: "utun9".into() }] {
+            let r = render(&engaged(phase, vec![(ip("203.0.113.7"), 443)]));
+            assert_eq!(r.matches("to 203.0.113.7 port 443").count(), 1, "{r}");
+        }
     }
 
     #[test]
@@ -559,17 +887,7 @@ mod tests {
 
     #[test]
     fn server_filter_refuses_fake_loopback_unspecified_and_multicast() {
-        let refused = [
-            "198.18.0.2",
-            "198.19.255.254",
-            "127.0.0.1",
-            "0.0.0.0",
-            "224.0.0.251",
-            "255.255.255.255",
-            "::1",
-            "::",
-            "ff02::1",
-        ];
+        let refused = ["198.18.0.2", "198.19.255.254", "127.0.0.1", "0.0.0.0", "224.0.0.251", "255.255.255.255", "::1", "::", "ff02::1"];
         for r in refused {
             assert!(!is_usable(ip(r)), "{r} must be refused");
         }
@@ -591,10 +909,6 @@ mod tests {
     fn server_list_never_empty() {
         assert!(usable_endpoints(&[], 443).is_err());
         assert!(usable_endpoints(&[ip("198.18.0.2"), ip("127.0.0.1")], 443).is_err());
-    }
-
-    fn set(items: &[Allow]) -> BTreeSet<Allow> {
-        items.iter().cloned().collect()
     }
 
     #[test]
@@ -627,10 +941,42 @@ mod tests {
     }
 
     #[test]
-    fn engaged_items_match_the_rules() {
-        let e = Engaged::new(vec![(ip("203.0.113.7"), 443)], Some("utun4".into()), None);
-        assert_eq!(e.allowed(), set(&[Allow::Endpoint(ip("203.0.113.7"), 443), Allow::Tun("utun4".into())]));
-        assert!(e.rules().contains("pass out quick on utun4 all keep state"));
+    fn root_access_withdrawn_flushes_everything() {
+        // Session to Held: the tunnel and root's direct access go.
+        let session = engaged(Phase::Session { tun: "utun4".into() }, vec![(ip("203.0.113.7"), 443)]);
+        let held = engaged(Phase::Held, vec![(ip("203.0.113.7"), 443)]);
+        assert_eq!(state_action(Some(&session.allowed()), &held.allowed()), StateAction::FlushAll);
+        // Held to Boot (the Start step before the TUN exists): root DNS goes.
+        let boot = engaged(Phase::Boot, vec![(ip("203.0.113.7"), 443)]);
+        assert_eq!(state_action(Some(&held.allowed()), &boot.allowed()), StateAction::FlushAll);
+        // Boot to Session (the second load of a Start): only additions, nothing flushed.
+        assert_eq!(state_action(Some(&boot.allowed()), &session.allowed()), StateAction::Keep);
+        // Held with a GitHub address that goes away: only that address's states die.
+        let gh = Engaged::new(Phase::Held, vec![], None, vec![ip("140.82.112.3")]);
+        let no_gh = Engaged::new(Phase::Held, vec![], None, vec![]);
+        assert_eq!(
+            state_action(Some(&gh.allowed()), &no_gh.allowed()),
+            StateAction::KillHosts(vec![ip("140.82.112.3")])
+        );
+    }
+
+    #[test]
+    fn engaged_items_match_the_phase() {
+        let e = engaged(Phase::Session { tun: "utun4".into() }, vec![(ip("203.0.113.7"), 443)]);
+        assert_eq!(
+            e.allowed(),
+            set(&[Allow::Endpoint(ip("203.0.113.7"), 443), Allow::Tun("utun4".into()), Allow::RootAll])
+        );
+        let held = Engaged::new(Phase::Held, vec![], None, vec![ip("140.82.112.3")]);
+        assert_eq!(held.allowed(), set(&[Allow::RootDns, Allow::Github(ip("140.82.112.3"))]));
+        assert_eq!(engaged(Phase::Boot, vec![]).allowed(), BTreeSet::new());
+    }
+
+    #[test]
+    fn phase_names_are_the_status_strings() {
+        assert_eq!(Phase::Boot.name(), "boot");
+        assert_eq!(Phase::Held.name(), "held");
+        assert_eq!(Phase::Session { tun: "utun0".into() }.name(), "session");
     }
 
     #[test]
@@ -669,5 +1015,91 @@ mod tests {
         assert!(!info_enabled("Status: Disabled\n"));
         assert!(main_references_anchor("anchor \"dev.veil\" quick all\nanchor \"com.apple/*\" all\n"));
         assert!(!main_references_anchor("anchor \"com.apple/*\" all\n"));
+    }
+
+    #[test]
+    fn state_modes_let_the_app_read_updates_and_nothing_else() {
+        // Traverse-only state directory, readable update folder, private cache file.
+        assert_eq!(STATE_DIR_MODE, 0o711);
+        assert_eq!(UPDATE_DIR_MODE, 0o755);
+        assert_eq!(PERSIST_FILE_MODE, 0o600);
+        // No one but root may write the state directory, and others cannot list it (no group/other r bit).
+        assert_eq!(STATE_DIR_MODE & 0o022, 0);
+        assert_eq!(STATE_DIR_MODE & 0o044, 0);
+        // Others may traverse it by name.
+        assert_ne!(STATE_DIR_MODE & 0o001, 0);
+    }
+
+    #[test]
+    fn persist_file_round_trips_and_has_only_ips() {
+        let f = PersistFile::from_endpoints(&[(ip("203.0.113.7"), 443), (ip("2001:db8::7"), 443)], "/Applications/Veil.app".into())
+            .unwrap();
+        let json = serde_json::to_string(&f).unwrap();
+        assert_eq!(
+            json,
+            r#"{"ips":["203.0.113.7","2001:db8::7"],"port":443,"bundle":"/Applications/Veil.app"}"#
+        );
+        assert_eq!(parse_persist(&json), Persisted::Armed(f.clone()));
+        assert_eq!(f.endpoints(), vec![(ip("203.0.113.7"), 443), (ip("2001:db8::7"), 443)]);
+        // Mixed ports cannot share one file.
+        assert!(PersistFile::from_endpoints(&[(ip("203.0.113.7"), 443), (ip("203.0.113.8"), 8443)], "/a".into()).is_none());
+        assert!(PersistFile::from_endpoints(&[], "/a".into()).is_none());
+    }
+
+    #[test]
+    fn corrupt_persist_files_are_corrupt_not_absent() {
+        let good = r#"{"ips":["203.0.113.7"],"port":443,"bundle":"/Applications/Veil.app"}"#;
+        assert!(matches!(parse_persist(good), Persisted::Armed(_)));
+        for bad in [
+            "",
+            "not json",
+            r#"{"ips":[],"port":443,"bundle":"/Applications/Veil.app"}"#,
+            r#"{"ips":["198.18.0.2"],"port":443,"bundle":"/Applications/Veil.app"}"#,
+            r#"{"ips":["203.0.113.7"],"port":0,"bundle":"/Applications/Veil.app"}"#,
+            r#"{"ips":["203.0.113.7"],"port":443,"bundle":"Veil.app"}"#,
+            r#"{"ips":["vpn.example.com"],"port":443,"bundle":"/Applications/Veil.app"}"#,
+            r#"{"ips":["203.0.113.7"],"bundle":"/Applications/Veil.app"}"#,
+        ] {
+            assert_eq!(parse_persist(bad), Persisted::Corrupt, "{bad}");
+        }
+    }
+
+    #[test]
+    fn boot_plan_table() {
+        let armed = Persisted::Armed(PersistFile {
+            ips: vec![ip("203.0.113.7")],
+            port: 443,
+            bundle: "/Applications/Veil.app".into(),
+        });
+        let server = vec![(ip("203.0.113.7"), 443)];
+        let anchor = "pass out quick inet proto { tcp udp } to 198.51.100.9 port 443 keep state\n";
+        let anchor_servers = vec![(ip("198.51.100.9"), 443)];
+        // Reboot (empty kernel): armed with the bundle present blocks from the cache only.
+        assert_eq!(boot_plan("", &armed, true), BootPlan::Boot(server.clone()));
+        // Armed but the app is gone: forget the cache, block nothing.
+        assert_eq!(boot_plan("", &armed, false), BootPlan::Forget);
+        // Not armed: nothing.
+        assert_eq!(boot_plan("", &Persisted::Absent, true), BootPlan::Nothing);
+        // Corrupt cache after a reboot: full block with no server (fail closed).
+        assert_eq!(boot_plan("", &Persisted::Corrupt, true), BootPlan::Boot(vec![]));
+        // The helper restarted while rules are in the kernel: adopt them as Held.
+        assert_eq!(boot_plan(anchor, &armed, true), BootPlan::Adopt(server));
+        assert_eq!(boot_plan(anchor, &Persisted::Absent, true), BootPlan::Adopt(anchor_servers.clone()));
+        assert_eq!(boot_plan(anchor, &Persisted::Corrupt, false), BootPlan::Adopt(anchor_servers));
+        // Whitespace only is an empty kernel.
+        assert_eq!(boot_plan("\n  \n", &Persisted::Absent, true), BootPlan::Nothing);
+    }
+
+    #[test]
+    fn servers_are_read_back_from_an_anchor() {
+        // As rendered.
+        let r = render(&engaged(Phase::Session { tun: "utun4".into() }, vec![(ip("203.0.113.7"), 443)]));
+        assert_eq!(servers_in_anchor(&r), vec![(ip("203.0.113.7"), 443)]);
+        // As pf may print it, with "=" and the protocols split.
+        let printed = "pass out quick inet proto tcp from any to 203.0.113.7 port = 443 keep state\n\
+                       pass out quick inet proto udp from any to 203.0.113.7 port = 443 keep state\n\
+                       pass out quick inet proto udp from any port = 68 to 192.168.1.1 port = 67 keep state\n\
+                       pass out quick proto tcp from any to 203.0.113.9 port = 443 user = 0 keep state\n";
+        assert_eq!(servers_in_anchor(printed), vec![(ip("203.0.113.7"), 443)]);
     }
 }

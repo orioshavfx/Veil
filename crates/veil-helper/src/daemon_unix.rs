@@ -17,7 +17,8 @@ use tokio::sync::Mutex;
 use veil_config::ServerConfig;
 use veil_engine::tun::TunOptions;
 use veil_engine::{Engine, EngineConfig};
-use veil_helper::killswitch::{self, Engaged, StateAction};
+use veil_helper::github;
+use veil_helper::killswitch::{self, BootPlan, Engaged, PersistFile, Persisted, Phase, StateAction};
 use veil_helper::{Request, Response, SOCKET_PATH, Status, VERSION};
 
 /// The helper's state. The kill switch part follows the lifecycle in killswitch.rs.
@@ -38,6 +39,12 @@ struct State {
     server_cache: Option<ServerCache>,
     /// How many times the watchdog had to repair pf.
     pf_repairs: u32,
+    /// GitHub direct downloads are on (see `Request::GithubDirect`).
+    github_on: bool,
+    /// The GitHub addresses allowed while the block is Held.
+    github_ips: Vec<IpAddr>,
+    /// "Block after reboot" is armed: killswitch.json exists and was accepted.
+    persist_armed: bool,
 }
 
 struct ServerCache {
@@ -46,26 +53,45 @@ struct ServerCache {
     endpoints: Vec<(IpAddr, u16)>,
 }
 
+/// The endpoints the kill switch lets through for one server.
+struct Resolved {
+    list: Vec<(IpAddr, u16)>,
+    /// Resolved just now (as opposed to taken from a cache): the saved addresses may be refreshed.
+    fresh: bool,
+}
+
 /// The endpoints the kill switch lets through for `server`. The name is resolved by the helper
 /// itself, over the physical interface (`veil_engine::tun::resolve_server`). The system resolver
 /// is never used: while a TUN is up it answers with fake addresses. If resolution fails, the last
 /// usable answer for the same host and port is used.
-async fn endpoints_for(shared: &Shared, server: &ServerConfig) -> Result<Vec<(IpAddr, u16)>> {
+///
+/// In the Boot phase no name can be resolved (root DNS is not allowed), so the addresses saved in
+/// killswitch.json are used for the same port. A literal address always resolves to itself.
+async fn endpoints_for(shared: &Shared, server: &ServerConfig) -> Result<Resolved> {
     let (host, port) = (server.address.clone(), server.port);
+    let in_boot = shared.lock().await.block.as_ref().is_some_and(|b| b.phase == Phase::Boot);
+    if in_boot
+        && host.parse::<IpAddr>().is_err()
+        && let Persisted::Armed(file) = killswitch::read_persist()
+        && file.port == port
+    {
+        tracing::info!("boot block: using the saved addresses of {host}");
+        return Ok(Resolved { list: file.endpoints(), fresh: false });
+    }
     let fresh = match veil_engine::tun::resolve_server(&host, port).await {
         Ok(ips) => killswitch::usable_endpoints(&ips, port).map_err(|e| format!("{host}: {e}")),
         Err(e) => Err(format!("resolve {host}: {e}")),
     };
     let mut s = shared.lock().await;
     match fresh {
-        Ok(endpoints) => {
-            s.server_cache = Some(ServerCache { host, port, endpoints: endpoints.clone() });
-            Ok(endpoints)
+        Ok(list) => {
+            s.server_cache = Some(ServerCache { host, port, endpoints: list.clone() });
+            Ok(Resolved { list, fresh: true })
         }
         Err(e) => match &s.server_cache {
             Some(c) if c.host == host && c.port == port => {
                 tracing::warn!("{e}; using the last address of {host}");
-                Ok(c.endpoints.clone())
+                Ok(Resolved { list: c.endpoints.clone(), fresh: false })
             }
             _ => bail!("{e}"),
         },
@@ -82,18 +108,17 @@ async fn gateway_now(shared: &Shared) -> Option<Ipv4Addr> {
     s.gateway
 }
 
+/// The Held rules for the servers and gateway of `block`, with the GitHub addresses in force.
+fn held_from(s: &State, block: &Engaged) -> Engaged {
+    Engaged::new(Phase::Held, block.servers.clone(), block.gateway, s.github_ips.clone())
+}
+
 /// Puts the kill switch rules in place and records them as the block. Replacement only: pf
 /// loads the new anchor in one step, so the previous rules hold until then. Open connections are
 /// killed only where the new rules no longer allow them (see `killswitch::state_action`).
 /// The caller holds the state lock. On error the recorded block changes only if the anchor
 /// already holds the new rules.
-async fn engage(
-    s: &mut State,
-    servers: Vec<(IpAddr, u16)>,
-    tun: Option<String>,
-    gateway: Option<Ipv4Addr>,
-) -> Result<()> {
-    let next = Engaged::new(servers, tun, gateway);
+async fn engage(s: &mut State, next: Engaged) -> Result<()> {
     let action: StateAction =
         killswitch::state_action(s.block.as_ref().map(Engaged::allowed).as_ref(), &next.allowed());
     let token = s.pf_token.clone();
@@ -275,10 +300,10 @@ fn check_geo_dir(dir: &Path, uid: u32) -> Result<PathBuf> {
 /// Create (if needed) and verify `name` inside the open directory `parent`: a real
 /// directory (never a symlink), owned by `owner`, mode 0700. All steps go through
 /// descriptors (mkdirat/openat/fstat/fchmod), nothing is looked up by path twice.
-fn private_dir_at(parent: &File, name: &OsStr, owner: u32) -> Result<File> {
+fn private_dir_at(parent: &File, name: &OsStr, owner: u32, mode: u32) -> Result<File> {
     use std::os::unix::fs::MetadataExt;
     let c = cstring(name)?;
-    if unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o700) } != 0 {
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), mode as libc::mode_t) } != 0 {
         let e = std::io::Error::last_os_error();
         if e.kind() != std::io::ErrorKind::AlreadyExists {
             return Err(e).with_context(|| format!("cannot create {name:?}"));
@@ -293,42 +318,53 @@ fn private_dir_at(parent: &File, name: &OsStr, owner: u32) -> Result<File> {
     if meta.uid() != owner {
         bail!("{name:?} has unexpected owner {}", meta.uid());
     }
-    if meta.mode() & 0o7777 != 0o700 {
-        dir.set_permissions(std::fs::Permissions::from_mode(0o700))?; // fchmod
+    if meta.mode() & 0o7777 != mode {
+        dir.set_permissions(std::fs::Permissions::from_mode(mode))?; // fchmod
     }
     Ok(dir)
 }
 
 /// `dir` must be absolute and canonical (no symlinks); its parent is walked with
 /// O_NOFOLLOW from "/" and the last component is handled relative to that descriptor.
-fn ensure_private_dir_canonical(dir: &Path, owner: u32) -> Result<File> {
+fn ensure_dir_canonical_mode(dir: &Path, owner: u32, mode: u32) -> Result<File> {
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         bail!("{} has no parent directory", dir.display());
     };
     let parent_fd = open_dir_nofollow(parent)?;
-    private_dir_at(&parent_fd, name, owner)
+    private_dir_at(&parent_fd, name, owner, mode)
 }
 
-/// Create (if needed) and verify a root-only directory: a real directory (never a
-/// symlink), owned by `owner`, mode 0700.
-fn ensure_private_dir(dir: &Path, owner: u32) -> Result<()> {
+/// Create (if needed) and verify a directory: a real directory (never a symlink), owned by
+/// `owner`, with exactly `mode`.
+fn ensure_dir_mode(dir: &Path, owner: u32, mode: u32) -> Result<()> {
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         bail!("{} has no parent directory", dir.display());
     };
     std::fs::create_dir_all(parent)?;
     // Canonicalize once, then re-walk that path without following links.
     let canon = parent.canonicalize()?.join(name);
-    ensure_private_dir_canonical(&canon, owner).map(|_| ())
+    ensure_dir_canonical_mode(&canon, owner, mode).map(|_| ())
+}
+
+/// Create (if needed) and verify a root-only directory: a real directory (never a
+/// symlink), owned by `owner`, mode 0700.
+fn ensure_private_dir(dir: &Path, owner: u32) -> Result<()> {
+    ensure_dir_mode(dir, owner, 0o700)
+}
+
+/// The helper's state directory: traversable by name, not listable (see `killswitch::STATE_DIR_MODE`).
+fn ensure_state_dir() -> Result<()> {
+    ensure_dir_mode(Path::new(DNS_BACKUP_DIR), 0, killswitch::STATE_DIR_MODE)
 }
 
 fn dns_backup_path() -> Result<PathBuf> {
-    ensure_private_dir(Path::new(DNS_BACKUP_DIR), 0)?;
+    ensure_state_dir()?;
     Ok(Path::new(DNS_BACKUP_DIR).join(DNS_BACKUP_FILE))
 }
 
 /// Root-only copy of the client's geo files; the engine reads only from here.
 fn geo_stage_dir() -> Result<PathBuf> {
-    ensure_private_dir(Path::new(DNS_BACKUP_DIR), 0)?;
+    ensure_state_dir()?;
     let dir = Path::new(DNS_BACKUP_DIR).join(GEO_STAGE_SUBDIR);
     ensure_private_dir(&dir, 0)?;
     Ok(dir)
@@ -450,6 +486,175 @@ async fn stage_geo(geo_dir: PathBuf, uid: u32) -> Result<PathBuf> {
     .context("geo copy task failed")?
 }
 
+/// After the engine is gone (the client exited, or its TUN died): a Session block becomes Held.
+/// The block never goes to Off here; only an explicit Stop lifts it.
+async fn hold_after_engine_stop(s: &mut State) {
+    let Some(block) = s.block.clone() else { return };
+    if !matches!(block.phase, Phase::Session { .. }) {
+        return;
+    }
+    let next = held_from(s, &block);
+    match engage(s, next).await {
+        Ok(()) => tracing::warn!("TUN stopped: kill switch holds until Start or Stop"),
+        Err(e) => tracing::error!("kill switch: cannot move to Held: {e:#}"),
+    }
+}
+
+/// Where GitHub downloads land: `update/` in the state directory. Its mode is
+/// `killswitch::UPDATE_DIR_MODE` (see the comment there), and it is emptied before each download.
+const UPDATE_SUBDIR: &str = "update";
+
+/// Makes sure `update/` exists with its mode and holds nothing from an earlier download.
+async fn prepare_update_dir() -> Result<PathBuf> {
+    tokio::task::spawn_blocking(|| -> Result<PathBuf> {
+        ensure_state_dir()?;
+        let dir = Path::new(DNS_BACKUP_DIR).join(UPDATE_SUBDIR);
+        ensure_dir_mode(&dir, 0, killswitch::UPDATE_DIR_MODE)?;
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(dir)
+    })
+    .await?
+}
+
+/// The addresses of a GitHub host from the helper's own resolver: usable only, IPv4 first.
+async fn resolve_github_host(host: &str) -> Result<Vec<IpAddr>> {
+    let found = veil_engine::tun::resolve_server(host, 443).await.with_context(|| format!("resolve {host}"))?;
+    let mut ips: Vec<IpAddr> = found.into_iter().filter(|ip| killswitch::is_usable(*ip)).collect();
+    ips.sort_by_key(|ip| ip.is_ipv6());
+    ips.dedup();
+    if ips.is_empty() {
+        bail!("no usable address for {host}");
+    }
+    Ok(ips)
+}
+
+/// Adds GitHub addresses to the Held rules when they are not allowed yet. Session already passes
+/// root, and Boot has no DNS, so only Held needs a change.
+async fn allow_github_ips(shared: &Shared, ips: &[IpAddr]) -> Result<()> {
+    let mut s = shared.lock().await;
+    let Some(block) = s.block.clone() else { return Ok(()) };
+    if block.phase != Phase::Held || ips.iter().all(|ip| s.github_ips.contains(ip)) {
+        return Ok(());
+    }
+    for ip in ips {
+        if !s.github_ips.contains(ip) {
+            s.github_ips.push(*ip);
+        }
+    }
+    let next = held_from(&s, &block);
+    engage(&mut s, next).await
+}
+
+/// Downloads a release asset as root: every host is checked against `github::HOSTS` before the
+/// helper connects, and so is every redirect. The file lands in `update/<name>`. The helper does
+/// not check the content; the app verifies the signature.
+async fn fetch_github(shared: &Shared, url: &str, name: &str) -> Response {
+    if !shared.lock().await.github_on {
+        return Response::Error { message: "GitHub direct updates are off".into() };
+    }
+    if !github::valid_name(name) {
+        return Response::Error { message: "the file name is not allowed".into() };
+    }
+    let mut target = match github::parse_url(url) {
+        Ok(t) => t,
+        Err(message) => return Response::Error { message },
+    };
+    let dir = match prepare_update_dir().await {
+        Ok(d) => d,
+        Err(e) => return Response::Error { message: format!("{e:#}") },
+    };
+    let part = dir.join(format!(".{name}.part"));
+    let file = dir.join(name);
+    for _ in 0..=github::MAX_REDIRECTS {
+        let ips = match resolve_github_host(&target.host).await {
+            Ok(ips) => ips,
+            Err(e) => return Response::Error { message: format!("{e:#}") },
+        };
+        if let Err(e) = allow_github_ips(shared, &ips).await {
+            return Response::Error { message: format!("kill switch: {e:#}") };
+        }
+        match veil_engine::download::get_to_file(&target.host, ips[0], &target.path, &part, github::MAX_BYTES).await {
+            Ok(veil_engine::download::Hop::Redirect(location)) => match github::parse_url(&location) {
+                Ok(next) => target = next,
+                Err(message) => {
+                    let _ = std::fs::remove_file(&part);
+                    return Response::Error { message };
+                }
+            },
+            Ok(veil_engine::download::Hop::Body(bytes)) => {
+                if let Err(message) = github::check_size(bytes) {
+                    let _ = std::fs::remove_file(&part);
+                    return Response::Error { message };
+                }
+                return match std::fs::set_permissions(&part, std::fs::Permissions::from_mode(killswitch::UPDATE_FILE_MODE))
+                    .and_then(|()| std::fs::rename(&part, &file))
+                {
+                    Ok(()) => Response::Fetched { path: file.to_string_lossy().into_owned(), bytes },
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&part);
+                        Response::Error { message: format!("cannot place the download: {e}") }
+                    }
+                };
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                return Response::Error { message: format!("download from {}: {e}", target.host) };
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&part);
+    Response::Error { message: "too many redirects".into() }
+}
+
+/// Start-up, before the helper serves requests: restores the block that the kernel and the cache
+/// call for (see `killswitch::boot_plan`). A cache that cannot be read blocks everything but the
+/// local network and DHCP (fail closed).
+async fn boot_block(shared: &Shared) {
+    let (file, kernel, gateway) = match tokio::task::spawn_blocking(|| {
+        (killswitch::read_persist(), killswitch::kernel_anchor(), killswitch::current_gateway())
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("kill switch: cannot read the saved state ({e}); blocking");
+            (Persisted::Corrupt, String::new(), None)
+        }
+    };
+    let bundle_exists = matches!(&file, Persisted::Armed(f) if Path::new(&f.bundle).exists());
+    let plan = killswitch::boot_plan(&kernel, &file, bundle_exists);
+    let mut s = shared.lock().await;
+    s.persist_armed = matches!(file, Persisted::Armed(_)) && plan != BootPlan::Forget;
+    match plan {
+        BootPlan::Nothing => {}
+        BootPlan::Forget => {
+            tracing::warn!("the app named in killswitch.json is gone: block after reboot is removed");
+            if let Err(e) = killswitch::remove_persist() {
+                tracing::error!("{e:#}");
+            }
+        }
+        BootPlan::Adopt(servers) => {
+            tracing::info!("kill switch rules from before this helper start: holding them");
+            if let Err(e) = engage(&mut s, Engaged::new(Phase::Held, servers, gateway, Vec::new())).await {
+                tracing::error!("kill switch: cannot adopt the rules: {e:#}");
+            }
+        }
+        BootPlan::Boot(servers) => {
+            tracing::info!("block after reboot: {} saved server address(es)", servers.len());
+            if let Err(e) = engage(&mut s, Engaged::new(Phase::Boot, servers, gateway, Vec::new())).await {
+                tracing::error!("kill switch: cannot apply the boot block: {e:#}");
+            }
+        }
+    }
+}
+
 async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Response {
     match req {
         Request::Status => {
@@ -457,6 +662,7 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             if s.engine.as_ref().is_some_and(Engine::tun_failed) {
                 tracing::error!("TUN packet loop died: stopping helper engine");
                 stop(&mut s).await;
+                hold_after_engine_stop(&mut s).await;
             }
             let (upload, download) = s.engine.as_ref().map_or((0, 0), |e| {
                 (e.stats().upload.load(Ordering::Relaxed), e.stats().download.load(Ordering::Relaxed))
@@ -468,6 +674,9 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 upload,
                 download,
                 standby: s.engine.as_ref().is_some_and(Engine::is_standby),
+                block: Some(s.block.as_ref().map_or("off", |b| b.phase.name()).to_string()),
+                persist_armed: s.persist_armed,
+                github_direct: s.github_on,
             })
         }
         Request::Standby { on } => {
@@ -510,7 +719,7 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             if let Some(server) = server {
                 // With the block on, the engine dials the resolved address and keeps the host name.
                 let config = match &endpoints {
-                    Some(ep) => server.pinned(ep[0].0),
+                    Some(ep) => server.pinned(ep.list[0].0),
                     None => *server,
                 };
                 if let Err(e) = engine.set_server(config).await {
@@ -518,14 +727,115 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 }
             }
             // The new endpoints replace the old ones in one load, after the engine uses them.
-            if let Some(ep) = endpoints
-                && let Some(block) = s.block.clone()
-                && let Err(e) = engage(&mut s, ep, block.tun, block.gateway).await
-            {
-                return Response::Error { message: format!("kill switch: {e:#}") };
+            if let Some(ep) = endpoints {
+                if let Some(block) = s.block.clone() {
+                    let next = Engaged::new(block.phase.clone(), ep.list.clone(), block.gateway, s.github_ips.clone());
+                    if let Err(e) = engage(&mut s, next).await {
+                        return Response::Error { message: format!("kill switch: {e:#}") };
+                    }
+                }
+                if ep.fresh
+                    && let Err(e) = killswitch::refresh_persist(&ep.list)
+                {
+                    tracing::warn!("block after reboot: cannot update killswitch.json: {e:#}");
+                }
             }
             Response::Ok
         }
+        Request::Release => {
+            let mut s = shared.lock().await;
+            stop(&mut s).await;
+            // Only a Session block changes. Boot and Held have no engine already; Off stays off.
+            let Some(block) = s.block.clone() else { return Response::Ok };
+            if !matches!(block.phase, Phase::Session { .. }) {
+                return Response::Ok;
+            }
+            let next = held_from(&s, &block);
+            match engage(&mut s, next).await {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error { message: format!("kill switch: {e:#}") },
+            }
+        }
+        Request::Persist { armed, server, bundle } => {
+            if !armed {
+                return match killswitch::remove_persist() {
+                    Ok(()) => {
+                        shared.lock().await.persist_armed = false;
+                        Response::Ok
+                    }
+                    Err(e) => Response::Error { message: format!("{e:#}") },
+                };
+            }
+            let (Some(server), Some(bundle)) = (server, bundle) else {
+                return Response::Error { message: "block after reboot needs the server and the app bundle".into() };
+            };
+            if !Path::new(&bundle).is_absolute() {
+                return Response::Error { message: "the app bundle path must be absolute".into() };
+            }
+            let resolved = match endpoints_for(shared, &server).await {
+                Ok(r) => r,
+                Err(e) => {
+                    // Fail closed: saved addresses are kept if there are any, and the setting stays armed.
+                    if let Persisted::Armed(_) = killswitch::read_persist() {
+                        tracing::warn!("block after reboot keeps its saved addresses: {e:#}");
+                        shared.lock().await.persist_armed = true;
+                        return Response::Ok;
+                    }
+                    return Response::Error { message: format!("cannot resolve the server: {e:#}") };
+                }
+            };
+            let Some(file) = PersistFile::from_endpoints(&resolved.list, bundle) else {
+                return Response::Error { message: "no usable server address to remember".into() };
+            };
+            match killswitch::write_persist(&file) {
+                Ok(()) => {
+                    shared.lock().await.persist_armed = true;
+                    Response::Ok
+                }
+                Err(e) => Response::Error { message: format!("{e:#}") },
+            }
+        }
+        Request::GithubDirect { on } => {
+            if !on {
+                let mut s = shared.lock().await;
+                s.github_on = false;
+                s.github_ips.clear();
+                if let Some(block) = s.block.clone()
+                    && block.phase == Phase::Held
+                {
+                    let next = held_from(&s, &block);
+                    if let Err(e) = engage(&mut s, next).await {
+                        return Response::Error { message: format!("kill switch: {e:#}") };
+                    }
+                }
+                return Response::Ok;
+            }
+            let mut ips: Vec<IpAddr> = Vec::new();
+            for host in github::HOSTS {
+                match resolve_github_host(host).await {
+                    Ok(found) => ips.extend(found),
+                    Err(e) => tracing::warn!("GitHub direct: {e:#}"),
+                }
+            }
+            ips.sort();
+            ips.dedup();
+            if ips.is_empty() {
+                return Response::Error { message: "GitHub direct updates: none of the GitHub hosts could be resolved".into() };
+            }
+            let mut s = shared.lock().await;
+            s.github_on = true;
+            s.github_ips = ips;
+            if let Some(block) = s.block.clone()
+                && block.phase == Phase::Held
+            {
+                let next = held_from(&s, &block);
+                if let Err(e) = engage(&mut s, next).await {
+                    return Response::Error { message: format!("kill switch: {e:#}") };
+                }
+            }
+            Response::Ok
+        }
+        Request::FetchGithub { url, name } => fetch_github(shared, &url, &name).await,
         Request::Stop => {
             let mut s = shared.lock().await;
             stop(&mut s).await;
@@ -568,15 +878,17 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             let mut s = shared.lock().await;
             // The engine dials the resolved address and keeps the host name for SNI and Host.
             let config_server = match &endpoints {
-                Some(ep) => server.pinned(ep[0].0),
+                Some(ep) => server.pinned(ep.list[0].0),
                 None => *server,
             };
-            // Replace, never remove first: with the kill switch, the server-only rules go in as one
-            // load before the old engine stops, so only the VPN server is reachable from then on.
-            // Without it, rules left by an earlier helper process must not keep the network blocked.
+            // Replace, never remove first: with the kill switch, the server-only rules (phase Boot)
+            // go in as one load before the old engine stops, so only the VPN server is reachable
+            // from then on. Without it, rules left by an earlier helper process must not keep the
+            // network blocked.
             match &endpoints {
                 Some(ep) => {
-                    if let Err(e) = engage(&mut s, ep.clone(), None, gateway).await {
+                    let next = Engaged::new(Phase::Boot, ep.list.clone(), gateway, Vec::new());
+                    if let Err(e) = engage(&mut s, next).await {
                         return Response::Error { message: format!("kill switch: {e:#}") };
                     }
                 }
@@ -598,8 +910,8 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 Ok(engine) => {
                     s.engine = Some(engine);
                     if let Some(endpoints) = endpoints {
-                        // Second load: the TUN device joins the rules. The server-only rules stay
-                        // in force until this one is loaded.
+                        // Second load: the TUN device joins the rules, and root's own traffic passes
+                        // (Session). The Boot rules stay in force until this one is loaded.
                         let tun = tokio::task::spawn_blocking(killswitch::current_tun).await.ok().flatten();
                         let Some(tun) = tun else {
                             // Without the TUN device in the rules the session cannot reach the
@@ -608,9 +920,15 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                             stop(&mut s).await;
                             return Response::Error { message: "kill switch: TUN has no route".into() };
                         };
-                        if let Err(e) = engage(&mut s, endpoints, Some(tun), gateway).await {
+                        let next = Engaged::new(Phase::Session { tun }, endpoints.list.clone(), gateway, Vec::new());
+                        if let Err(e) = engage(&mut s, next).await {
                             stop(&mut s).await;
                             return Response::Error { message: format!("kill switch: {e:#}") };
+                        }
+                        if endpoints.fresh
+                            && let Err(e) = killswitch::refresh_persist(&endpoints.list)
+                        {
+                            tracing::warn!("block after reboot: cannot update killswitch.json: {e:#}");
                         }
                     }
                     let shared = shared.clone();
@@ -632,9 +950,8 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                         if let Some(engine) = s.engine.take() {
                             engine.stop().await;
                         }
-                        if s.block.is_some() {
-                            tracing::warn!("TUN stopped: kill switch keeps blocking until Stop");
-                        }
+                        // Session becomes Held: no engine, but the block stays (never Off).
+                        hold_after_engine_stop(&mut s).await;
                     }));
                     Response::Ok
                 }
@@ -719,6 +1036,7 @@ pub async fn main() -> Result<()> {
         .and_then(|p| veil_helper::file_hash(&p).ok())
         .unwrap_or_default();
     let shared: Shared = Arc::new(Mutex::new(State { binary_hash, ..Default::default() }));
+    boot_block(&shared).await;
     tokio::spawn(watchdog(shared.clone()));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
@@ -990,9 +1308,9 @@ mod tests {
         let (_t, base) = canon_scratch("priv-mid");
         std::fs::create_dir_all(base.join("real")).unwrap();
         std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
-        assert!(ensure_private_dir_canonical(&base.join("link/geo"), current_uid()).is_err());
+        assert!(ensure_dir_canonical_mode(&base.join("link/geo"), current_uid(), 0o700).is_err());
         assert!(!base.join("real/geo").exists());
-        ensure_private_dir_canonical(&base.join("real/geo"), current_uid()).unwrap();
+        ensure_dir_canonical_mode(&base.join("real/geo"), current_uid(), 0o700).unwrap();
         assert!(base.join("real/geo").is_dir());
     }
 

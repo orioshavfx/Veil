@@ -112,11 +112,13 @@ pub fn uninstall() -> Result<()> {
     // helper is gone nothing could lift them, so a failed flush stops the uninstall (the helper and
     // its block stay, and the user can try again). The pf reference the helper held is not released
     // here (the helper process is killed); whether pf then stays enabled is unverified [verify on macOS].
+    // The cache for "block after reboot" goes too, so no block is restored at the next boot.
     let script = format!(
         "/sbin/pfctl -a {ANCHOR} -F all || exit 1 ; \
          /bin/launchctl bootout system/{LABEL} 2>/dev/null ; \
-         /bin/rm -f {PLIST_PATH} {INSTALL_PATH} {SOCKET_PATH}",
+         /bin/rm -f {PLIST_PATH} {INSTALL_PATH} {SOCKET_PATH} {PERSIST}",
         ANCHOR = crate::killswitch::ANCHOR,
+        PERSIST = shell_quote(&crate::killswitch::persist_path()),
     );
     run_as_admin(&script, "Veil wants to remove its helper.")
 }
