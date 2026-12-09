@@ -4,7 +4,7 @@ members = ["crates/*", "app/src-tauri"]
 
 [workspace.package]
 edition = "2024"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 license = "MIT"
 
 [workspace.dependencies]
