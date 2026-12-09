@@ -56,6 +56,40 @@ pub fn physical_bypass() -> Result<(String, Bypass)> {
     physical_net().map(|(phys, bypass, _)| (phys, bypass))
 }
 
+/// Addresses of a server host name, resolved over the physical interface with the DNS servers
+/// the bypass uses. Never the system resolver: while a TUN is up it answers with fake addresses
+/// (see [`FakeIp`]). A literal address is returned as it is. Used by the kill switch helper,
+/// which resolves the server itself and then dials the address (see `ServerConfig::pinned`).
+pub async fn resolve_server(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
+    let addr = Address::from_host(host, port);
+    if let Address::Socket(sa) = addr {
+        return Ok(vec![sa.ip()]);
+    }
+    let bypass = tokio::task::spawn_blocking(physical_for_resolution).await.map_err(io::Error::other)??;
+    let addrs = dial::resolve_with(&addr, Some(&bypass)).await?;
+    Ok(addrs.into_iter().map(|a| a.ip()).collect())
+}
+
+/// The physical bypass seen the last time the default route was not a tunnel's. While a TUN
+/// holds the default route, the physical interface can no longer be read from the route.
+static LAST_PHYSICAL: Mutex<Option<Bypass>> = Mutex::new(None);
+
+/// The bypass for the helper's own lookups: the current physical one when the default route
+/// shows it, otherwise the one seen last (a TUN is up, and its routes name the tunnel instead).
+fn physical_for_resolution() -> io::Result<Bypass> {
+    match physical_bypass() {
+        Ok((phys, bypass)) if !phys.starts_with("utun") => {
+            *LAST_PHYSICAL.lock().unwrap() = Some(bypass.clone());
+            Ok(bypass)
+        }
+        _ => LAST_PHYSICAL
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| io::Error::other("no physical network known (offline?)")),
+    }
+}
+
 /// Like [`physical_bypass`], plus the system's own DNS servers (without the fallbacks).
 fn physical_net() -> Result<(String, Bypass, Vec<IpAddr>)> {
     let phys = veil_sysproxy::default_interface()?;
