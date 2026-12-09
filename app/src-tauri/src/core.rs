@@ -578,6 +578,10 @@ impl Core {
         if on && self.conn.is_none() {
             self.start_in_standby().await;
         }
+        // Off with nothing connected: lift rules that a session which died may have left behind.
+        if !on && self.conn.is_none() {
+            lift_kill_switch().await;
+        }
         Ok(())
     }
 
@@ -749,6 +753,7 @@ impl Core {
                         mixed_port: port,
                         routes: veil_helper::TunRoutes::All,
                         standby: false,
+                        killswitch: self.standby_allowed(),
                     };
                     tokio::task::spawn_blocking(move || veil_helper::call(&req)).await??;
                     self.conn = Some(Conn::Tun);
@@ -793,6 +798,7 @@ impl Core {
             mixed_port: self.state.settings.mixed_port,
             routes: veil_helper::TunRoutes::All,
             standby: true,
+            killswitch: true,
         };
         let r = tokio::task::spawn_blocking(move || helper_ok(veil_helper::call(&req)?))
             .await
@@ -957,9 +963,16 @@ impl Core {
             return false;
         }
         tracing::error!("the TUN helper stopped while connected: disconnecting");
-        self.disconnect().await;
+        // Do not call disconnect(): it sends Stop, and Stop lifts the kill switch rules. The
+        // helper has already stopped its TUN, and the rules must stay until standby takes over.
+        self.standby = false;
+        self.conn = None;
+        self.connected_at = None;
         if self.standby_allowed() {
             self.start_in_standby().await;
+        } else {
+            // No kill switch wanted any more: the rules must go, or nothing could reach the network.
+            lift_kill_switch().await;
         }
         self.last_error = Some(if self.standby {
             "The TUN tunnel stopped unexpectedly. Kill switch kept VPN traffic blocked; connect again.".into()
@@ -1345,6 +1358,20 @@ impl Core {
 }
 
 /// The helper ships next to the app binary (Contents/MacOS in the bundle).
+/// Lifts the helper's kill switch rules. Stop also tears down a TUN if one runs, so call it
+/// only when no session is meant to stay on standby. Failures are logged, not shown.
+#[cfg(not(windows))]
+async fn lift_kill_switch() {
+    match tokio::task::spawn_blocking(|| veil_helper::call(&veil_helper::Request::Stop)).await {
+        Ok(Err(e)) => tracing::warn!("lifting the kill switch: {e:#}"),
+        Err(e) => tracing::warn!("lifting the kill switch: {e}"),
+        Ok(Ok(_)) => {}
+    }
+}
+
+#[cfg(windows)]
+async fn lift_kill_switch() {}
+
 #[cfg(not(windows))]
 fn helper_binary() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;

@@ -2,7 +2,7 @@
 
 use std::ffi::{CString, OsStr};
 use std::fs::File;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::os::unix::fs::PermissionsExt;
@@ -23,6 +23,46 @@ struct State {
     binary_hash: String,
     engine: Option<Engine>,
     watcher: Option<tokio::task::JoinHandle<()>>,
+    /// Kill switch rules are in place (pf), until an explicit Stop lifts them.
+    kill_switch: bool,
+    /// The utun device the kill switch lets through.
+    tun: Option<String>,
+}
+
+/// Resolve the VPN server to the addresses pf has to let through. Done before any block,
+/// because DNS is blocked once the kill switch is on.
+async fn server_endpoints(server: &veil_config::ServerConfig) -> Result<Vec<(IpAddr, u16)>> {
+    let (host, port) = (server.address.clone(), server.port);
+    tokio::task::spawn_blocking(move || {
+        let addrs: Vec<(IpAddr, u16)> = (host.as_str(), port)
+            .to_socket_addrs()
+            .with_context(|| format!("resolve {host}"))?
+            .map(|a| (a.ip(), port))
+            .collect();
+        if addrs.is_empty() {
+            bail!("no address for {host}");
+        }
+        Ok(addrs)
+    })
+    .await?
+}
+
+/// Install the kill switch rules. Off macOS there is no packet filter here, so it is only logged.
+async fn engage(endpoints: Vec<(IpAddr, u16)>, tun: Option<String>) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let rules = veil_helper::killswitch::render(&endpoints, tun.as_deref());
+        #[cfg(target_os = "macos")]
+        {
+            veil_helper::killswitch::apply(&rules)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = rules;
+            tracing::warn!("kill switch packet filter is macOS only: no rules applied");
+            Ok(())
+        }
+    })
+    .await?
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -345,27 +385,56 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 Ok(d) => d,
                 Err(e) => return Response::Error { message: format!("{e:#}") },
             };
+            // Resolve the new server before the block changes; without it the kill switch
+            // keeps the old rules and the new server stays unreachable (fail closed).
+            let endpoints = match &server {
+                Some(server) => server_endpoints(server).await.ok(),
+                None => None,
+            };
             let s = shared.lock().await;
             let Some(engine) = s.engine.as_ref() else {
                 return Response::Error { message: "not running".into() };
             };
+            // With the kill switch on, a server that cannot be resolved is refused before the
+            // engine changes, so the session keeps its current, working server.
+            if server.is_some() && s.kill_switch && endpoints.is_none() {
+                return Response::Error { message: "kill switch: cannot resolve the new server".into() };
+            }
             if let Some(routing) = routing
                 && let Err(e) = engine.set_routing(&routing, &geo_dir)
             {
                 return Response::Error { message: format!("{e:#}") };
             }
-            if let Some(server) = server
-                && let Err(e) = engine.set_server(*server).await
-            {
-                return Response::Error { message: format!("{e:#}") };
+            if let Some(server) = server {
+                if let Err(e) = engine.set_server(*server).await {
+                    return Response::Error { message: format!("{e:#}") };
+                }
+                if s.kill_switch
+                    && let Some(endpoints) = endpoints
+                    && let Err(e) = engage(endpoints, s.tun.clone()).await
+                {
+                    return Response::Error { message: format!("kill switch: {e:#}") };
+                }
             }
             Response::Ok
         }
         Request::Stop => {
-            stop(&mut *shared.lock().await).await;
+            let mut s = shared.lock().await;
+            stop(&mut s).await;
+            // The only place the kill switch is lifted: a dead app or helper never gets here.
+            // Always clear the anchor, even when this helper process does not know about the
+            // rules (for example after launchd restarted it): an empty flush is harmless.
+            if let Err(e) = veil_helper::killswitch::flush_or_noop().await {
+                tracing::error!("kill switch could not be lifted: {e:#}");
+                return Response::Error { message: format!("kill switch could not be lifted: {e:#}") };
+            }
+            if std::mem::take(&mut s.kill_switch) {
+                tracing::info!("kill switch lifted");
+            }
+            s.tun = None;
             Response::Ok
         }
-        Request::Start { server, routing, geo_dir, mixed_port, routes, standby } => {
+        Request::Start { server, routing, geo_dir, mixed_port, routes, standby, killswitch } => {
             let geo_dir = match stage_geo(geo_dir, uid).await {
                 Ok(d) => d,
                 Err(e) => return Response::Error { message: format!("{e:#}") },
@@ -374,8 +443,36 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 Ok(p) => p,
                 Err(e) => return Response::Error { message: format!("{e:#}") },
             };
+            if killswitch && !cfg!(target_os = "macos") {
+                tracing::warn!("kill switch requested on a platform without the packet filter");
+            }
+            // Kill switch first, while DNS still works: resolve the server, then block everything
+            // except it. The TUN device is added to the rules once it exists.
+            let endpoints = if killswitch && cfg!(target_os = "macos") {
+                let ep = match server_endpoints(&server).await {
+                    Ok(ep) => ep,
+                    Err(e) => return Response::Error { message: format!("kill switch: {e:#}") },
+                };
+                if let Err(e) = engage(ep.clone(), None).await {
+                    return Response::Error { message: format!("kill switch: {e:#}") };
+                }
+                Some(ep)
+            } else {
+                // Without the kill switch, rules left by an earlier helper process must not keep
+                // the network blocked: clear them before the tunnel starts.
+                if let Err(e) = veil_helper::killswitch::flush_or_noop().await {
+                    return Response::Error { message: format!("clearing old kill switch rules: {e:#}") };
+                }
+                None
+            };
             let mut s = shared.lock().await;
+            // Internal stop: the rules stay (they are replaced below), so there is no open gap.
             stop(&mut s).await;
+            if endpoints.is_some() {
+                // Set before anything else can fail, so a later Stop lifts these rules.
+                s.kill_switch = true;
+                s.tun = None;
+            }
             let config = EngineConfig {
                 listen: SocketAddr::from(([127, 0, 0, 1], mixed_port)),
                 server: *server,
@@ -386,6 +483,21 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             match Engine::start_with_standby(config, standby).await {
                 Ok(engine) => {
                     s.engine = Some(engine);
+                    if let Some(endpoints) = endpoints {
+                        let tun = tokio::task::spawn_blocking(veil_helper::killswitch::current_tun).await.ok().flatten();
+                        let Some(tun) = tun else {
+                            // Without the TUN device in the rules the session cannot reach the
+                            // internet: stop it, keep the block (fail closed).
+                            tracing::error!("kill switch: no TUN route after start, stopping TUN");
+                            stop(&mut s).await;
+                            return Response::Error { message: "kill switch: TUN has no route".into() };
+                        };
+                        if let Err(e) = engage(endpoints, Some(tun.clone())).await {
+                            stop(&mut s).await;
+                            return Response::Error { message: format!("kill switch: {e:#}") };
+                        }
+                        s.tun = Some(tun);
+                    }
                     let shared = shared.clone();
                     s.watcher = Some(tokio::spawn(async move {
                         loop {
@@ -405,10 +517,19 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                         if let Some(engine) = s.engine.take() {
                             engine.stop().await;
                         }
+                        if s.kill_switch {
+                            tracing::warn!("TUN stopped: kill switch keeps blocking until Stop");
+                        }
                     }));
                     Response::Ok
                 }
-                Err(e) => Response::Error { message: format!("{e:#}") },
+                Err(e) => {
+                    // The rules stay: a failed start must not open the network.
+                    if s.kill_switch {
+                        tracing::warn!("TUN failed to start: kill switch keeps blocking");
+                    }
+                    Response::Error { message: format!("{e:#}") }
+                }
             }
         }
     }

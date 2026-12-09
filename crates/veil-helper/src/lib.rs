@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod killswitch;
+
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use veil_config::{RoutingConfig, ServerConfig};
@@ -27,6 +29,10 @@ pub enum Request {
         /// Bring the tunnel up already on standby (the kill switch before the first connect).
         #[serde(default)]
         standby: bool,
+        /// Kill switch on: pf blocks everything except the VPN server and the TUN device, and
+        /// the block survives the session dying. Lifted only by [`Request::Stop`].
+        #[serde(default)]
+        killswitch: bool,
     },
     /// Switch server and/or rules of the running session without restarting TUN.
     Update {
