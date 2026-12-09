@@ -147,10 +147,12 @@ jobs:
         # releases/latest/download/latest.json, and GitHub's "latest release" skips drafts and
         # prereleases, so such a release would never reach the installed apps.
         run: |
+          # Alpha tags are prereleases and never "latest": stable installs (releases/latest) do not see them.
+          case "$TAG" in *-alpha.*) MARK="--prerelease" ;; *) MARK="--latest" ;; esac
           if ! gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release create "$TAG" \
               dist/Veil.zip dist/Veil.app.tar.gz dist/Veil.app.tar.gz.sig dist/latest.json dist/SHA256SUMS \
-              --title "Veil $TAG" --notes-file notes.md --latest --target "$GITHUB_SHA"
+              --title "Veil $TAG" --notes-file notes.md $MARK --target "$GITHUB_SHA"
           else
             gh release upload "$TAG" \
               dist/Veil.zip dist/Veil.app.tar.gz dist/Veil.app.tar.gz.sig dist/latest.json dist/SHA256SUMS \
@@ -162,6 +164,8 @@ jobs:
           TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          # An alpha must never move the Homebrew cask (stable users would get it).
+          case "$VERSION" in *-alpha.*) echo "alpha release: cask not bumped"; exit 0 ;; esac
           if [ -z "$TAP_TOKEN" ]; then
             echo "::warning::the TAP_TOKEN secret is not set: orioshavfx/homebrew-veil was not updated"
             exit 0
