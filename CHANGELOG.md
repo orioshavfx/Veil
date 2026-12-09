@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Kill switch (macOS, TUN): "Keep block on quit" keeps the block after Quit (held state). Off by default.
+- Kill switch: "Block after reboot" blocks the internet from boot until Veil starts, using a cache
+  of server IPs. It forces "Launch Veil when I log in" on. Off by default.
+- Settings: "Direct updates" lets the TUN helper download app updates directly from github.com,
+  release-assets.githubusercontent.com and objects.githubusercontent.com. The app still verifies
+  the signature. Off by default.
+- Kill switch: the local network and AirDrop (`awdl0`) pass in every state.
+
+### Changed
+
+- Kill switch: the block has session, held and boot states. Client exit and engine death leave it
+  held, and Stop is sent only explicitly.
+- The helper's direct traffic is the only direct traffic while a tunnel runs.
+
+### Fixed (kill switch, phase 1)
+
+- The kill switch is enforced with pf on macOS.
+- The helper resolves the servers itself, and the pf rules are safer.
+- Rules are no longer lifted when standby is lost or a resume fails.
+- The app never drops the block silently and never sends Stop before Start.
+
 ## 1.1.1
 
 ### Fixed

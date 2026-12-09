@@ -38,13 +38,33 @@ TUN mode installs `dev.veil.helper`, a launchd daemon that runs as root and keep
    `networksetup -setdnsservers <service> Empty`.
 5. **`veil-cli run --tun` with `sudo`** (debug CLI) makes root read and write files in your user data
    directory. Do not use it on multi-user machines. Use the app instead.
-6. **Standby (kill switch) only holds while the app and the helper run.** It lives in the helper's
-   memory. If Veil quits or crashes, the helper notices that the app is gone and removes the
-   tunnel, and traffic goes out directly again; if the helper itself dies, launchd restarts it
-   without a tunnel. Standby is not saved: Veil started again is plainly disconnected. It is a
-   convenience against accidental leaks, not a firewall.
+6. **The kill switch is a convenience against accidental leaks, not a firewall.** It is pf rules in
+   the anchor `dev.veil`, held by the helper. It has three states:
+   - **Session:** the tunnel is running. Traffic goes through the tunnel; only the helper's own
+     traffic (`user 0`) goes direct.
+   - **Held:** after Quit or tunnel loss, with no tunnel. Only the helper's DNS (port 53) and, if
+     **Direct updates** is on, the GitHub download hosts pass, so hostnames can resolve.
+   - **Boot:** only if **Block after reboot** is on. From boot until Veil starts, the block uses a
+     cache of server IPs and no DNS.
+
+   Loopback, DHCP, the local network (10/8, 172.16/12, 192.168/16, 169.254/16, link-local and
+   multicast IPv4/IPv6) and AirDrop (`awdl0`) pass in every state, and so do the configured server
+   endpoints. **Keep block on quit** keeps the block after Quit; without it, Quit lifts the block.
+   If the cache is missing or unreadable at boot, the whole network is blocked (except the local
+   network and DHCP) until Veil starts, and Veil itself is blocked too. Rescue:
+   `sudo pfctl -a dev.veil -F all`.
 7. **Local proxy port without authentication.** In Proxy mode and in the helper, the local
    SOCKS/HTTP port listens on `127.0.0.1` and any local user can use it.
+
+### The kill switch (pf)
+
+- **Root processes can reach the network directly** while a session runs (pf `user 0`). A root
+  process other than Veil's helper can leave the machine.
+- **Stop over the helper socket has no caller signature check** without a Developer ID (see item 1).
+- **Boot block window:** at start there is a short window before the kill switch applies at the
+  helper level and before the cache loads.
+- **Boot IP refresh is not implemented:** the cached server IPs are not refreshed in the background yet.
+- **pf behaviour is not yet verified on macOS in every case.**
 
 ### Your data
 
@@ -63,6 +83,13 @@ build from source.
 - **Where from:** only `https://github.com/orioshavfx/Veil/releases/latest/download/latest.json`
   (HTTPS, compiled into the app), and the `Veil.app.tar.gz` it names. GitHub's "latest release"
   is the trust root for *which* version is offered; the signature decides *whether* it is installed.
+  **Direct updates** (Settings, off by default) lets the TUN helper, as root, fetch the package
+  itself from `github.com`, `release-assets.githubusercontent.com` and
+  `objects.githubusercontent.com` only, over TCP 443 to the resolved IPs of those hosts. The app
+  still verifies the signature. The update check still goes through the VPN in this version;
+  `latest.json` is not yet fetched directly.
+- **Release channel:** only signed releases, only from github.com, no telemetry, and nothing is
+  downloaded automatically during install.
 - **Signature:** every update package is signed with minisign (Tauri's updater format) by a key
   that only the project owner has (on their own Mac and as a GitHub Actions secret; never in the
   repository). The public key is compiled into the app (`UPDATER_PUBKEY` in
