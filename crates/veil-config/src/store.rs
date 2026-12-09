@@ -44,6 +44,19 @@ pub struct Settings {
     /// Start Veil (hidden, in the menu bar / tray) when the user logs in. Off by default.
     #[serde(default)]
     pub launch_at_login: bool,
+    /// Kill switch (macOS): quitting Veil keeps the block (the helper holds the rules) instead of
+    /// lifting it. Off by default: quitting lifts the block.
+    #[serde(default)]
+    pub keep_block_on_quit: bool,
+    /// Kill switch (macOS): the helper restores a server-only block at boot, until Veil starts.
+    /// Turns "Launch Veil when I log in" on, and cannot be turned off while it is on. Off by default.
+    #[serde(default)]
+    pub block_after_reboot: bool,
+    /// macOS: the update package is downloaded by the helper directly from GitHub (three hosts,
+    /// port 443, root only) instead of through the VPN. The signature is still checked by the app.
+    /// Off by default.
+    #[serde(default)]
+    pub updates_direct: bool,
 }
 
 fn default_true() -> bool {
@@ -66,6 +79,9 @@ impl Default for Settings {
             check_updates: true,
             auto_connect: false,
             launch_at_login: false,
+            keep_block_on_quit: false,
+            block_after_reboot: false,
+            updates_direct: false,
         }
     }
 }
@@ -283,6 +299,20 @@ mod tests {
         let s = Settings { kill_switch: true, ..Settings::default() };
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert!(back.kill_switch);
+    }
+
+    #[test]
+    fn kill_switch_options_default_off_for_old_settings() {
+        // A state.json from before the phase 2 options loads, with all three off.
+        let old = r#"{"settings":{"mixed_port":2080,"mode":"tun","set_system_proxy":true,"kill_switch":true}}"#;
+        let state: AppState = serde_json::from_str(old).unwrap();
+        assert!(state.settings.kill_switch);
+        assert!(!state.settings.keep_block_on_quit);
+        assert!(!state.settings.block_after_reboot);
+        assert!(!state.settings.updates_direct);
+        let on = Settings { keep_block_on_quit: true, block_after_reboot: true, updates_direct: true, ..Settings::default() };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert!(back.keep_block_on_quit && back.block_after_reboot && back.updates_direct);
     }
 
     #[test]
