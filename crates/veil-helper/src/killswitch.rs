@@ -515,6 +515,7 @@ pub fn release(token: String) {
 pub fn release(_token: String) {}
 
 /// Creates the state directory and sets [`STATE_DIR_MODE`] (see the comment on that constant).
+#[cfg(unix)]
 fn prepare_state_dir() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(STATE_DIR).context("create kill switch state dir")?;
@@ -686,6 +687,7 @@ pub fn persist_path() -> String {
 
 /// Reads the cache file as root would trust it: a regular file owned by root with mode 0600.
 /// Anything else that exists is corrupt, not absent.
+#[cfg(unix)]
 pub fn read_persist() -> Persisted {
     use std::os::unix::fs::MetadataExt;
     let path = persist_path();
@@ -704,6 +706,7 @@ pub fn read_persist() -> Persisted {
 }
 
 /// Writes the cache file: mode 0600 inside the 0700 state directory, replaced atomically.
+#[cfg(unix)]
 pub fn write_persist(file: &PersistFile) -> anyhow::Result<()> {
     let json = serde_json::to_string(file)?;
     prepare_state_dir()?;
@@ -721,6 +724,7 @@ pub fn remove_persist() -> anyhow::Result<()> {
 
 /// Rewrites the cache with new endpoints, keeping its bundle, when the setting is armed.
 /// Returns whether it was armed.
+#[cfg(unix)]
 pub fn refresh_persist(endpoints: &[(IpAddr, u16)]) -> anyhow::Result<bool> {
     let Persisted::Armed(old) = read_persist() else { return Ok(false) };
     let file = PersistFile::from_endpoints(endpoints, old.bundle).context("no endpoints to remember")?;
@@ -728,6 +732,7 @@ pub fn refresh_persist(endpoints: &[(IpAddr, u16)]) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+#[cfg(unix)]
 fn write_root_file(path: &str, content: &str) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::os::unix::fs::PermissionsExt;
