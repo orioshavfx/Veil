@@ -59,7 +59,17 @@
         <input type="checkbox" id="kill-switch">
         <span>Block sites that use VPN while it is off</span>
       </label>
-      <p class="desc" id="kill-switch-desc" hidden>TUN mode only. All traffic outside the VPN is blocked, including sites the rules send direct: from the moment Veil starts, before the first connection, and after you disconnect. Quitting Veil lifts the block.</p>
+      <p class="desc" id="kill-switch-desc" hidden>TUN mode only. All traffic outside the VPN is blocked, including sites the rules send direct: from the moment Veil starts, before the first connection, and after you disconnect. Quitting Veil lifts the block unless “Keep the block when Veil quits” is on.</p>
+      <label class="check" id="keep-block-row" hidden>
+        <input type="checkbox" id="keep-block-on-quit">
+        <span>Keep the block when Veil quits</span>
+      </label>
+      <p class="desc" id="keep-block-desc" hidden>Quitting then leaves the block in place: no internet until Veil starts again and you connect. Local network and printers keep working.</p>
+      <label class="check" id="block-after-reboot-row" hidden>
+        <input type="checkbox" id="block-after-reboot">
+        <span>Block after reboot</span>
+      </label>
+      <p class="desc" id="block-after-reboot-desc" hidden>After a restart only the VPN server is reachable, until Veil starts at login and you connect. Local network and printers keep working. Needs the kill switch on.</p>
     </section>
 
     <section class="card" id="startup-card">
@@ -68,6 +78,7 @@
         <input type="checkbox" id="launch-at-login">
         <span>Launch Veil when I log in</span>
       </label>
+      <p class="desc" id="launch-locked" hidden>Required while “Block after reboot” is on.</p>
       <label class="check">
         <input type="checkbox" id="auto-connect">
         <span>Connect when Veil opens</span>
@@ -128,6 +139,11 @@
         <input type="checkbox" id="check-updates">
         <span>Check for updates at startup</span>
       </label>
+      <label class="check" id="updates-direct-row" hidden>
+        <input type="checkbox" id="updates-direct">
+        <span>Download updates directly from GitHub</span>
+      </label>
+      <p class="desc" id="updates-direct-desc" hidden>With this on, Veil’s helper downloads an update straight from GitHub (github.com and *.githubusercontent.com, port 443, only those hosts), not through the VPN. Veil still checks the update’s signature before installing it. Looking for a new version still goes through the VPN while the kill switch is on.</p>
       <p class="desc" id="updates-desc" hidden>Veil asks github.com for the latest release; an update is downloaded from GitHub (github.com and *.githubusercontent.com). GitHub sees your IP address (your real one if the VPN is not connected at that moment) and the user agent “tauri-plugin-updater”. Your Veil version, servers and settings are not sent.</p>
     </section>
   </main>

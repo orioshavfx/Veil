@@ -32,6 +32,9 @@ const COMMANDS: &[&str] = &[
     "set_check_updates",
     "set_auto_connect",
     "set_launch_at_login",
+    "set_keep_block_on_quit",
+    "set_block_after_reboot",
+    "set_updates_direct",
 ];
 
 fn main() {

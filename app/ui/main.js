@@ -202,7 +202,18 @@ function render() {
   $('kill-switch-row').hidden = !killShown;
   $('kill-switch-desc').hidden = !killShown;
   $('kill-switch').checked = Boolean(s.kill_switch);
+  // The two kill switch options are macOS (pf) only, and need the kill switch on.
+  const optionsShown = killShown && Boolean(s.kill_switch) && s.platform === 'macos';
+  $('keep-block-row').hidden = !optionsShown;
+  $('keep-block-desc').hidden = !optionsShown;
+  $('keep-block-on-quit').checked = Boolean(s.keep_block_on_quit);
+  $('block-after-reboot-row').hidden = !optionsShown;
+  $('block-after-reboot-desc').hidden = !optionsShown;
+  $('block-after-reboot').checked = Boolean(s.block_after_reboot);
   $('launch-at-login').checked = Boolean(s.launch_at_login);
+  // Forced on while the boot block is on: it cannot be turned off then.
+  $('launch-at-login').disabled = Boolean(s.block_after_reboot);
+  $('launch-locked').hidden = !s.block_after_reboot;
   $('launch-at-login-row').hidden = !s.autostart_available;
   $('auto-connect').checked = Boolean(s.auto_connect);
   if ($('routing').children.length !== s.presets.length) {
@@ -602,6 +613,9 @@ function renderUpdates() {
   $('check-update').textContent = checking ? 'Checking…' : 'Check for updates';
   $('check-updates-row').hidden = !ready;
   $('updates-desc').hidden = !ready;
+  $('updates-direct-row').hidden = !ready;
+  $('updates-direct-desc').hidden = !ready;
+  if (state) $('updates-direct').checked = Boolean(state.updates_direct);
   $('update-pill').hidden = !(ready && u.available);
   let text = '';
   if (u.availability === 'unsupported') text = `Veil does not update itself on this system. Download new versions from ${u.releases_page}`;
@@ -731,6 +745,25 @@ $('launch-at-login').onchange = (e) => {
 $('check-updates').onchange = (e) => {
   const enabled = e.target.checked;
   call('set_check_updates', { enabled }).catch(() => { e.target.checked = !enabled; });
+};
+
+$('keep-block-on-quit').onchange = (e) => {
+  const enabled = e.target.checked;
+  call('set_keep_block_on_quit', { enabled }).catch(() => { e.target.checked = !enabled; });
+};
+
+// The helper arms or disarms the boot block (it may ask for the administrator password first).
+// The state is read back afterwards, so a refused change shows the real setting.
+$('block-after-reboot').onchange = (e) => {
+  const enabled = e.target.checked;
+  if (busy) { e.target.checked = !enabled; return; }
+  action(null, () => call('set_block_after_reboot', { enabled })).catch(() => {});
+};
+
+$('updates-direct').onchange = (e) => {
+  const enabled = e.target.checked;
+  if (busy) { e.target.checked = !enabled; return; }
+  action(null, () => call('set_updates_direct', { enabled })).catch(() => {});
 };
 
 $('update-pill').onclick = () => {

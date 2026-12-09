@@ -1,7 +1,7 @@
 //! Application state behind the UI: profiles, settings and the live connection.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -88,6 +88,12 @@ pub struct UiState {
     auto_connect: bool,
     launch_at_login: bool,
     autostart_available: bool,
+    /// Kill switch (macOS): keep the block when quitting.
+    keep_block_on_quit: bool,
+    /// Kill switch (macOS): the boot block is armed. It forces `launch_at_login` on.
+    block_after_reboot: bool,
+    /// macOS: updates download through the helper from GitHub, not through the VPN.
+    updates_direct: bool,
     error: Option<String>,
     port: u16,
     /// `macos` or `windows`, for platform-specific texts in the UI.
@@ -250,8 +256,11 @@ impl Core {
             standby_available: STANDBY_AVAILABLE,
             check_updates: self.state.settings.check_updates,
             auto_connect: self.state.settings.auto_connect,
-            launch_at_login: self.state.settings.launch_at_login,
+            launch_at_login: self.launch_at_login(),
             autostart_available: crate::autostart::AVAILABLE,
+            keep_block_on_quit: self.state.settings.keep_block_on_quit,
+            block_after_reboot: self.state.settings.block_after_reboot,
+            updates_direct: self.state.settings.updates_direct,
             error: self.last_error.clone(),
             port: self.state.settings.mixed_port,
             platform: std::env::consts::OS,
@@ -482,6 +491,7 @@ impl Core {
         self.state.selected = Some(id);
         self.save()?;
         tracing::info!("switching to {}", profile.name);
+        let boot_server = profile.server.clone();
         // Swap the server inside the running session; no reconnect.
         match &self.conn {
             Some(Conn::Proxy { engine, .. }) => engine.set_server(profile.server).await?,
@@ -495,7 +505,20 @@ impl Core {
             }
             None => {}
         }
+        // The boot block caches the server's addresses, so it follows the selection.
+        if self.state.settings.block_after_reboot {
+            self.refresh_boot_block(boot_server).await;
+        }
         Ok(())
+    }
+
+    /// Re-arms the boot block for `server` (the helper keeps the old cache when it cannot resolve
+    /// the new one, and says so). A failure is shown; nothing is lifted here.
+    async fn refresh_boot_block(&mut self, server: veil_config::ServerConfig) {
+        if let Err(e) = persist_boot_block(true, Some(server)).await {
+            tracing::warn!("block after reboot: {e:#}");
+            self.last_error = Some(format!("The block after reboot does not use the selected server yet: {e:#}"));
+        }
     }
 
     pub async fn set_mode(&mut self, mode: ConnectionMode) -> Result<()> {
@@ -577,6 +600,11 @@ impl Core {
     /// system is back to normal at once.
     pub async fn set_kill_switch(&mut self, on: bool) -> Result<()> {
         let was_on = self.state.settings.kill_switch;
+        // The boot block belongs to the kill switch: it is disarmed with it (no rule is lifted
+        // here; a failure keeps the kill switch on and says why).
+        if !on && self.state.settings.block_after_reboot {
+            self.set_block_after_reboot(false).await?;
+        }
         self.state.settings.kill_switch = on;
         self.save()?;
         self.settings_changed().await;
@@ -612,17 +640,96 @@ impl Core {
     /// Settings → Startup: start the app at login. The system entry is changed first and the
     /// setting follows only when that worked, so the switch never shows a state that is not real.
     pub fn set_launch_at_login(&mut self, on: bool) -> Result<()> {
+        // The boot block needs Veil to start at login: it stays on while the block is armed.
+        if !on && self.state.settings.block_after_reboot {
+            bail!("Turn off “Block after reboot” first: it needs Veil to start at login.");
+        }
         crate::autostart::set(on)?;
         self.state.settings.launch_at_login = on;
         self.save()
     }
 
+    /// Whether Veil starts at login: the setting, or forced on by the armed boot block.
+    fn launch_at_login(&self) -> bool {
+        self.state.settings.launch_at_login || self.state.settings.block_after_reboot
+    }
+
     /// Start of the app: the autostart entry points at the app as it is now (it may have moved).
     pub fn refresh_autostart(&self) {
-        if self.state.settings.launch_at_login
+        if self.launch_at_login()
             && let Err(e) = crate::autostart::set(true)
         {
             tracing::warn!("autostart entry: {e:#}");
+        }
+    }
+
+    /// Settings → Kill switch: keep the block when Veil quits (see `quit`).
+    pub fn set_keep_block_on_quit(&mut self, on: bool) -> Result<()> {
+        self.state.settings.keep_block_on_quit = on;
+        self.save()
+    }
+
+    /// Settings → Kill switch: "Block after reboot". On: the helper caches the server's addresses
+    /// and restores a server-only block at boot until Veil starts; Veil then starts at login.
+    /// Off: the cache is deleted. Nothing is saved, and no login item changed, unless the helper
+    /// has answered; a failed "off" keeps the setting on, because the boot block would stay.
+    pub async fn set_block_after_reboot(&mut self, on: bool) -> Result<()> {
+        if !BOOT_BLOCK_AVAILABLE {
+            bail!("Block after reboot is available on macOS only.");
+        }
+        if !on {
+            persist_boot_block(false, None)
+                .await
+                .context("the block after reboot stays on: the TUN helper did not turn it off")?;
+            self.state.settings.block_after_reboot = false;
+            return self.save();
+        }
+        if !self.state.settings.kill_switch {
+            bail!("Turn on the kill switch first: the block after reboot is the kill switch's block.");
+        }
+        let server = self.state.selected_profile().context("add a server first")?.server.clone();
+        ensure_helper().await?;
+        persist_boot_block(true, Some(server)).await?;
+        // Login start first: the boot block without it would never be lifted by starting Veil.
+        if let Err(e) = crate::autostart::set(true) {
+            let _ = persist_boot_block(false, None).await;
+            return Err(e.context("Block after reboot needs Veil to start at login, and that could not be set"));
+        }
+        self.state.settings.block_after_reboot = true;
+        self.state.settings.launch_at_login = true;
+        if let Err(e) = self.save() {
+            let _ = persist_boot_block(false, None).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Settings → Updates: download updates through the helper from GitHub (see `updater`). The
+    /// helper must accept the change first; "off" is sent too, but a helper that cannot be
+    /// reached does not keep the setting on.
+    pub async fn set_updates_direct(&mut self, on: bool) -> Result<()> {
+        if on {
+            if !BOOT_BLOCK_AVAILABLE {
+                bail!("Direct updates are available on macOS only.");
+            }
+            send_github_direct(true)
+                .await
+                .context("the TUN helper did not accept the change: connect once in TUN mode so it is installed, then try again")?;
+        } else if let Err(e) = send_github_direct(false).await {
+            tracing::warn!("GitHub updates direct off: {e:#}");
+        }
+        self.state.settings.updates_direct = on;
+        self.save()
+    }
+
+    /// Start of the app: the helper's GitHub exception follows the setting. The helper keeps its
+    /// flag when the app quits, so this is sent in both directions. Failures are logged only.
+    pub async fn sync_github_direct(&self) {
+        if !BOOT_BLOCK_AVAILABLE {
+            return;
+        }
+        if let Err(e) = send_github_direct(self.state.settings.updates_direct).await {
+            tracing::warn!("GitHub updates direct: {e:#}");
         }
     }
 
@@ -915,12 +1022,23 @@ impl Core {
         Ok(())
     }
 
-    /// The app is quitting: everything stops, a session on standby included, and the
-    /// system gets its normal network back.
+    /// The app is quitting. With the kill switch enforced and "keep block on quit" on, the tunnel
+    /// stops and the helper keeps the block as held (`Release`, which never flushes): nothing is
+    /// lifted. Otherwise everything stops, a session on standby included, and the system gets its
+    /// normal network back.
     ///
-    /// Lift path Q: an explicit quit lifts the kill switch rules. Keeping the block on quit is
-    /// the optional setting planned for phase 2; until it exists, quit always lifts.
+    /// Lift path Q: an explicit quit with "keep block on quit" off lifts the kill switch rules
+    /// (`Stop`, through `lift_kill_switch` or `disconnect`).
     pub async fn quit(&mut self) {
+        if self.kill_switch_enforced() && self.state.settings.keep_block_on_quit {
+            tracing::info!("quitting with the kill switch on: its block stays in place");
+            if let Err(e) = release_kill_switch().await {
+                // Never Stop instead: the rules stay as they are, and the helper ends the tunnel itself.
+                tracing::warn!("keeping the block on quit: {e:#}");
+            }
+            self.drop_tun_locally();
+            return;
+        }
         if plan(self.session(), UserEvent::Quit, self.standby_allowed()) == Step::Stop {
             self.disconnect().await;
         } else if self.kill_switch_enforced() {
@@ -1002,7 +1120,7 @@ impl Core {
     ///
     /// A TUN session sends `Stop`, which lifts the kill switch rules. With the kill switch on,
     /// these are the only callers that may reach it (every lift path, see also `lift_kill_switch`):
-    /// - `quit` (path Q, an explicit quit);
+    /// - `quit` (path Q, an explicit quit with "keep block on quit" off);
     /// - `set_kill_switch(false)` (L1), `settings_changed` (L3), `connect_inner` restart and
     ///   `turn_off` stop (L5): all three only when standby is not allowed, i.e. the kill switch is off;
     /// - `reconnect_if_connected`, `standby_lost` (Linux): not on macOS with the kill switch on,
@@ -1530,9 +1648,11 @@ impl Core {
 /// Lifts the helper's kill switch rules by sending `Stop`, which also tears down a TUN if one
 /// runs. Failures are logged, not shown. Every call site is a lift path, and its condition:
 /// - L1 `set_kill_switch(false)` with nothing connected: the user turned the kill switch off;
-/// - Q `quit` with the kill switch enforced and nothing connected: an explicit quit;
+/// - Q `quit` with the kill switch enforced, "keep block on quit" off and nothing connected: an
+///   explicit quit;
 /// - L4 `tun_lost` with the kill switch off: no standby wanted any more.
-/// Nothing else sends `Stop` (see `disconnect`). The update path never lifts (path R).
+/// Nothing else sends `Stop` (see `disconnect`). The update path never lifts (path R), and neither
+/// does "keep block on quit" (`Release`, see `quit`) or the boot block settings (`Persist`).
 #[cfg(not(windows))]
 async fn lift_kill_switch() {
     match tokio::task::spawn_blocking(|| veil_helper::call(&veil_helper::Request::Stop)).await {
@@ -1561,6 +1681,153 @@ fn helper_binary() -> Result<PathBuf> {
         }
     }
     bail!("veil-helper not found next to {}", exe.display())
+}
+
+/// The kill switch options (boot block, keep block on quit, GitHub exception) use pf rules and
+/// helper requests that exist on macOS only.
+const BOOT_BLOCK_AVAILABLE: bool = cfg!(target_os = "macos");
+
+/// The helper's answer as a result. An `Error` answer is shown as the helper's text; an older
+/// helper that does not know a request gets the "reinstall" advice (`error_text`). Nothing falls
+/// back to `Stop` because of it.
+fn helper_answer(call: Result<veil_helper::Response>) -> Result<veil_helper::Response> {
+    match call? {
+        veil_helper::Response::Error { message } => bail!("{}", veil_helper::error_text(&message)),
+        other => Ok(other),
+    }
+}
+
+/// Keeps the block when Veil quits: the helper stops the tunnel and holds the rules (`Release`,
+/// which never flushes). Only `quit`, with "keep block on quit" on.
+async fn release_kill_switch() -> Result<()> {
+    tokio::task::spawn_blocking(|| helper_answer(veil_helper::call(&veil_helper::Request::Release)).map(drop)).await?
+}
+
+/// Arms (`armed`, with the server whose addresses the boot block caches) or disarms the helper's
+/// boot block. Arming names the app bundle, which the helper checks at boot.
+async fn persist_boot_block(armed: bool, server: Option<veil_config::ServerConfig>) -> Result<()> {
+    let bundle = if armed { Some(app_bundle()?) } else { None };
+    tokio::task::spawn_blocking(move || {
+        let req = veil_helper::Request::Persist { armed, server: server.map(Box::new), bundle };
+        helper_answer(veil_helper::call(&req)).map(drop)
+    })
+    .await?
+}
+
+/// Sets the helper's GitHub exception. The flag lives in the helper's memory, so the app sends
+/// it at every start.
+async fn send_github_direct(on: bool) -> Result<()> {
+    tokio::task::spawn_blocking(move || helper_answer(veil_helper::call(&veil_helper::Request::GithubDirect { on })).map(drop))
+        .await?
+}
+
+/// Installs the helper when it is missing or not the one this app ships. Asks for the
+/// administrator password, as connecting in TUN mode does.
+#[cfg(not(windows))]
+async fn ensure_helper() -> Result<()> {
+    let helper = helper_binary()?;
+    let shipped = helper.clone();
+    if !tokio::task::spawn_blocking(move || veil_helper::is_current(&shipped)).await? {
+        tracing::info!("installing helper from {}", helper.display());
+        tokio::task::spawn_blocking(move || veil_helper::install(&helper))
+            .await?
+            .context("could not install the helper")?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn ensure_helper() -> Result<()> {
+    bail!("the kill switch helper does not exist on Windows")
+}
+
+/// Updates direct: the helper downloads `url` into its update folder as `name` (it checks the URL
+/// itself: https, and one of the three GitHub hosts) and the bytes are read here. The GitHub
+/// exception is set first, because the download needs it. Blocking: call it off the async
+/// workers. The caller checks the update's signature.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn fetch_github(url: &str, name: &str) -> Result<Vec<u8>> {
+    helper_answer(veil_helper::call(&veil_helper::Request::GithubDirect { on: true }))?;
+    let req = veil_helper::Request::FetchGithub { url: url.to_string(), name: name.to_string() };
+    match helper_answer(veil_helper::call(&req))? {
+        veil_helper::Response::Fetched { path, bytes } => {
+            let data = std::fs::read(&path).with_context(|| format!("cannot read the download the helper saved ({path})"))?;
+            if data.len() as u64 != bytes {
+                bail!("the download the helper saved is incomplete ({} of {bytes} bytes)", data.len());
+            }
+            Ok(data)
+        }
+        other => bail!("unexpected answer from the helper: {other:?}"),
+    }
+}
+
+/// The app bundle (`Veil.app`) that `exe` runs from: `<bundle>/Contents/MacOS/<exe>`. None for a
+/// copy outside a bundle, and for one that macOS runs from a randomized read-only location (App
+/// Translocation): its path would not exist at boot.
+fn bundle_of(exe: &Path) -> Option<&Path> {
+    if exe.components().any(|c| c.as_os_str() == "AppTranslocation") {
+        return None;
+    }
+    let macos = exe.parent().filter(|p| p.file_name().is_some_and(|n| n == "MacOS"))?;
+    let contents = macos.parent().filter(|p| p.file_name().is_some_and(|n| n == "Contents"))?;
+    contents.parent().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+}
+
+/// The bundle path of this copy, for the boot block.
+fn app_bundle() -> Result<String> {
+    let exe = std::env::current_exe().context("cannot find Veil's own path")?;
+    let bundle = bundle_of(&exe).context(
+        "Block after reboot needs Veil in the Applications folder: move Veil there, open it from there and try again",
+    )?;
+    bundle.to_str().map(str::to_string).context("the app bundle path is not valid text")
+}
+
+#[cfg(test)]
+mod kill_switch_option_tests {
+    use std::path::Path;
+
+    use super::{bundle_of, helper_answer};
+
+    #[test]
+    fn helper_error_answers_become_errors_with_the_helper_text() {
+        use veil_helper::{Response, error_text};
+        let ok = helper_answer(Ok(Response::Ok));
+        assert!(matches!(ok, Ok(Response::Ok)));
+        // An older helper that does not know the request: the reinstall advice, never a silent Stop.
+        let old = format!("{} unknown variant `release`", veil_helper::BAD_REQUEST);
+        let err = helper_answer(Ok(Response::Error { message: old.clone() })).unwrap_err().to_string();
+        assert_eq!(err, error_text(&old));
+        assert!(err.contains("different version of Veil"), "{err}");
+        assert!(helper_answer(Ok(Response::Error { message: "not running".into() })).is_err());
+        assert!(helper_answer(Err(anyhow::anyhow!("no socket"))).is_err());
+    }
+
+    #[test]
+    fn boot_block_names_only_an_app_bundle() {
+        assert_eq!(
+            bundle_of(Path::new("/Applications/Veil.app/Contents/MacOS/veil-app")),
+            Some(Path::new("/Applications/Veil.app"))
+        );
+        assert_eq!(bundle_of(Path::new("/Users/me/target/release/veil-app")), None);
+        assert_eq!(bundle_of(Path::new("/x/Veil/Contents/MacOS/veil-app")), None);
+        let translocated = Path::new("/private/var/folders/x/T/AppTranslocation/ABC/d/Veil.app/Contents/MacOS/veil-app");
+        assert_eq!(bundle_of(translocated), None);
+    }
+
+    #[test]
+    fn block_after_reboot_keeps_login_start_on() {
+        use veil_config::store::Store;
+        let dir = std::env::temp_dir().join(format!("veil-boot-block-{}", uuid::Uuid::new_v4()));
+        let mut core = super::Core::open_store(Store::open(&dir).unwrap()).unwrap();
+        core.state.settings.block_after_reboot = true;
+        // Refused before anything is changed: the login item and the setting stay as they are.
+        assert!(core.set_launch_at_login(false).is_err());
+        assert!(!core.state.settings.launch_at_login);
+        let snap = serde_json::to_value(core.snapshot()).unwrap();
+        assert_eq!(snap["launch_at_login"], true);
+        assert_eq!(snap["block_after_reboot"], true);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]

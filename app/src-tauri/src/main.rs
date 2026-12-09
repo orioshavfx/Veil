@@ -152,6 +152,25 @@ async fn set_launch_at_login(core: CoreState<'_>, enabled: bool) -> Result<(), S
     core.lock().await.set_launch_at_login(enabled).map_err(msg)
 }
 
+/// Settings → Kill switch: quitting keeps the block instead of lifting it.
+#[tauri::command]
+async fn set_keep_block_on_quit(core: CoreState<'_>, enabled: bool) -> Result<(), String> {
+    core.lock().await.set_keep_block_on_quit(enabled).map_err(msg)
+}
+
+/// Settings → Kill switch: the boot block (the helper arms or disarms it; it may ask for the
+/// administrator password the first time).
+#[tauri::command]
+async fn set_block_after_reboot(core: CoreState<'_>, enabled: bool) -> Result<(), String> {
+    core.lock().await.set_block_after_reboot(enabled).await.map_err(msg)
+}
+
+/// Settings → Updates: the helper downloads updates from GitHub directly (see `updater`).
+#[tauri::command]
+async fn set_updates_direct(core: CoreState<'_>, enabled: bool) -> Result<(), String> {
+    core.lock().await.set_updates_direct(enabled).await.map_err(msg)
+}
+
 /// The kill switch is on but no session holds the block: tries to establish it again (a Start on
 /// standby). A failure stays in the core's last error; nothing is lifted here.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -688,6 +707,9 @@ fn main() {
             updater::set_check_updates,
             set_auto_connect,
             set_launch_at_login,
+            set_keep_block_on_quit,
+            set_block_after_reboot,
+            set_updates_direct,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -907,6 +929,12 @@ fn main() {
             }
             // The autostart entry follows the app if it was moved; then connect / standby.
             app.state::<Mutex<Core>>().blocking_lock().refresh_autostart();
+            // The helper's GitHub exception follows the setting. The helper keeps its flag across
+            // app starts, so it is sent every time, on and off (macOS; failures are logged).
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                handle.state::<Mutex<Core>>().lock().await.sync_github_direct().await;
+            });
             if !connect_tun {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(startup_connect(handle));

@@ -398,6 +398,24 @@ mod mac {
         }
     }
 
+    /// Name of the package the helper saves an update under (its update folder).
+    const PACKAGE_NAME: &str = "Veil.app.tar.gz";
+
+    /// With "updates direct" on: the helper downloads the package from GitHub (its three hosts
+    /// only, as root; see `core::fetch_github`). The signature is checked with the plugin's own
+    /// `verify`, the same check its `download` makes.
+    async fn fetch_direct(update: &Update) -> Result<Vec<u8>, String> {
+        let url = update.download_url.to_string();
+        let fetch = tokio::task::spawn_blocking(move || crate::core::fetch_github(&url, PACKAGE_NAME));
+        let bytes = tokio::time::timeout(DOWNLOAD_TIMEOUT, fetch)
+            .await
+            .map_err(|_| "The download timed out. Check your internet connection and try again.".to_string())?
+            .map_err(|e| format!("Update failed: {e}"))?
+            .map_err(|e| format!("{e:#}"))?;
+        update.verify(&bytes).map_err(|e| explain(&e))?;
+        Ok(bytes)
+    }
+
     pub async fn install(app: &AppHandle, ticket: &Ticket<'_>) -> Result<(), String> {
         // Before anything is downloaded or stopped: can this copy of Veil be replaced at all?
         let exe = std::env::current_exe().map_err(|e| format!("Update failed: cannot find Veil's own path ({e})."))?;
@@ -408,36 +426,42 @@ mod mac {
         if crate::core::CONNECTING.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(CONNECTING_MSG.into());
         }
-        {
+        let direct = {
             let c = tokio::time::timeout(CORE_WAIT, core.lock()).await.map_err(|_| BUSY)?;
             // With the kill switch on, the download goes through the running VPN: the block refuses every other route.
             if c.update_waits_for_vpn() {
                 return Err(WAITS_FOR_VPN_MSG.into());
             }
-        }
+            c.state.settings.updates_direct
+        };
 
         let mut update = find(app).await?.ok_or("Veil is already up to date.")?;
         update.timeout = Some(DOWNLOAD_TIMEOUT);
         tracing::info!("downloading update {}", update.version);
         emit_progress(app, Phase::Downloading, 0, None);
-        let mut downloaded = 0u64;
-        let mut shown = 0u64;
-        let bytes = tokio::time::timeout(
-            DOWNLOAD_TIMEOUT,
-            update.download(
-                |chunk, total| {
-                    downloaded += chunk as u64;
-                    if downloaded - shown >= 256 * 1024 || Some(downloaded) == total {
-                        shown = downloaded;
-                        emit_progress(app, Phase::Downloading, downloaded, total);
-                    }
-                },
-                || {},
-            ),
-        )
-        .await
-        .map_err(|_| "The download timed out. Check your internet connection and try again.".to_string())?
-        .map_err(|e| explain(&e))?;
+        let bytes = if direct {
+            fetch_direct(&update).await?
+        } else {
+            let mut downloaded = 0u64;
+            let mut shown = 0u64;
+            tokio::time::timeout(
+                DOWNLOAD_TIMEOUT,
+                update.download(
+                    |chunk, total| {
+                        downloaded += chunk as u64;
+                        if downloaded - shown >= 256 * 1024 || Some(downloaded) == total {
+                            shown = downloaded;
+                            emit_progress(app, Phase::Downloading, downloaded, total);
+                        }
+                    },
+                    || {},
+                ),
+            )
+            .await
+            .map_err(|_| "The download timed out. Check your internet connection and try again.".to_string())?
+            .map_err(|e| explain(&e))?
+        };
+        let downloaded = bytes.len() as u64;
 
         // The package is here and its signature checked (`download` verifies it): only now
         // quit for the restart, and keep the core locked from here to the restart, so nothing

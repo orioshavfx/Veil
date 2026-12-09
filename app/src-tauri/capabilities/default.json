@@ -28,6 +28,9 @@
     "allow-install-update",
     "allow-set-check-updates",
     "allow-set-auto-connect",
-    "allow-set-launch-at-login"
+    "allow-set-launch-at-login",
+    "allow-set-keep-block-on-quit",
+    "allow-set-block-after-reboot",
+    "allow-set-updates-direct"
   ]
 }
