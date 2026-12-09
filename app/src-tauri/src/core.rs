@@ -500,6 +500,11 @@ impl Core {
 
     pub async fn set_mode(&mut self, mode: ConnectionMode) -> Result<()> {
         let previous = self.state.settings.mode;
+        // The kill switch blocks everything outside the tunnel, which the Proxy mode does not
+        // use. Leaving TUN would lift it, so the switch is refused until the kill switch is off.
+        if self.state.settings.kill_switch && previous == ConnectionMode::Tun && !matches!(mode, ConnectionMode::Tun) {
+            bail!("Turn the kill switch off before switching to Proxy mode: it blocks traffic outside the tunnel.");
+        }
         let was_connected = self.is_connected();
         self.state.settings.mode = mode;
         self.save()?;
@@ -571,6 +576,7 @@ impl Core {
     /// Turns the kill switch on or off. Off while on standby: the tunnel is removed and the
     /// system is back to normal at once.
     pub async fn set_kill_switch(&mut self, on: bool) -> Result<()> {
+        let was_on = self.state.settings.kill_switch;
         self.state.settings.kill_switch = on;
         self.save()?;
         self.settings_changed().await;
@@ -581,6 +587,18 @@ impl Core {
         // Off with nothing connected: lift rules that a session which died may have left behind.
         if !on && self.conn.is_none() {
             lift_kill_switch().await;
+        }
+        // Changed while a TUN tunnel runs: its pf rules were set (or not) at its start, so it
+        // has to start again. The new Start sets or clears the rules.
+        if was_on != on && matches!(self.conn, Some(Conn::Tun)) && !self.standby && cfg!(target_os = "macos") {
+            if on {
+                // Enabling: the new Start sets the rules in place of the running tunnel's, with no gap.
+                self.drop_tun_locally();
+            } else {
+                // Disabling: the rules must go, and only a Stop removes them, so the tunnel restarts.
+                self.disconnect().await;
+            }
+            self.connect().await?;
         }
         Ok(())
     }
@@ -776,21 +794,24 @@ impl Core {
         if !self.standby_allowed() || self.conn.is_some() {
             return;
         }
-        let Some(profile) = self.state.selected_profile().cloned() else { return };
+        let Some(profile) = self.state.selected_profile().cloned() else {
+            self.kill_switch_unavailable("no server is selected");
+            return;
+        };
         let routing = self.state.settings.routing();
         if let Err(e) = geodata::ensure_available(&routing, self.store.dir()) {
-            tracing::info!("no standby before the first connection: {e:#}");
+            self.kill_switch_unavailable(&format!("{e:#}"));
             return;
         }
         let helper = match helper_binary() {
             Ok(h) => h,
             Err(e) => {
-                tracing::warn!("no standby before the first connection: {e:#}");
+                self.kill_switch_unavailable(&format!("{e:#}"));
                 return;
             }
         };
         if !tokio::task::spawn_blocking(move || veil_helper::is_current(&helper)).await.unwrap_or(false) {
-            tracing::info!("no standby before the first connection: the helper is not installed yet");
+            self.kill_switch_unavailable("the helper is not installed or is out of date");
             return;
         }
         let req = veil_helper::Request::Start {
@@ -814,8 +835,16 @@ impl Core {
                 self.connected_at = None;
                 tracing::info!("standby before the first connection: VPN traffic blocked");
             }
-            Err(e) => tracing::warn!("no standby before the first connection: {e:#}"),
+            Err(e) => self.kill_switch_unavailable(&format!("{e:#}")),
         }
+    }
+
+    /// The kill switch is on but could not start, so traffic is not blocked. Said out loud:
+    /// a silent failure would leave the user believing the traffic is protected.
+    #[cfg(not(windows))]
+    fn kill_switch_unavailable(&mut self, reason: &str) {
+        tracing::warn!("kill switch not active: {reason}");
+        self.last_error = Some(format!("The kill switch is on but not active ({reason}). Traffic is not blocked."));
     }
 
     /// Windows has no standby (the TUN runs inside the app).
@@ -842,9 +871,22 @@ impl Core {
     /// The app is quitting: everything stops, a session on standby included, and the
     /// system gets its normal network back.
     pub async fn quit(&mut self) {
+        // With the kill switch enforced by pf, quitting must not lift its rules: the helper
+        // stops the tunnel once this process is gone, and the block keeps the traffic in.
+        if self.kill_switch_enforced() {
+            tracing::info!("quitting with the kill switch on: its rules stay in place");
+            self.drop_tun_locally();
+            return;
+        }
         if plan(self.session(), UserEvent::Quit, self.standby_allowed()) == Step::Stop {
             self.disconnect().await;
         }
+    }
+
+    /// The kill switch is enforced by pf rules that survive the app and helper dying. Only
+    /// macOS has them, and only in TUN mode with the setting on.
+    fn kill_switch_enforced(&self) -> bool {
+        cfg!(target_os = "macos") && self.standby_allowed()
     }
 
     /// The user's "Disconnect" (button, tray, panel). With the kill switch on in TUN mode the
@@ -868,12 +910,18 @@ impl Core {
                         tracing::info!("standby: VPN traffic blocked");
                     }
                     Err(e) => {
-                        tracing::error!("standby failed ({e:#}): stopping TUN instead");
-                        self.disconnect().await;
+                        // Never lift the kill switch on a failed disconnect: the tunnel stays up
+                        // and the user is told why. Disconnect can be tried again.
+                        tracing::error!("standby failed ({e:#}): the tunnel stays up");
+                        self.last_error = Some(format!(
+                            "Could not switch to the kill switch standby ({e:#}). The VPN is still on."
+                        ));
                     }
                 }
             }
             Step::Stop => self.disconnect().await,
+            // Nothing is connected, but the kill switch is on: block again, not leave the system open.
+            Step::Nothing if self.conn.is_none() && self.standby_allowed() => self.start_in_standby().await,
             _ => {}
         }
     }
@@ -948,7 +996,7 @@ impl Core {
         // On macOS the kill switch is pf rules in the kernel, and they outlive the helper's
         // standby. Stop would lift them and send traffic out directly, so with the kill switch
         // still on they stay, and the user is told that the block holds.
-        if cfg!(target_os = "macos") && self.standby_allowed() {
+        if self.kill_switch_enforced() {
             tracing::error!("the helper no longer holds the standby: kill switch rules stay in place");
             self.drop_tun_locally();
             self.last_error = Some(KILL_SWITCH_HOLDS_MSG.into());
