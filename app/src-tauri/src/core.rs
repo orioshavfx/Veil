@@ -593,11 +593,11 @@ impl Core {
         if was_on != on && matches!(self.conn, Some(Conn::Tun)) && !self.standby && cfg!(target_os = "macos") {
             if on {
                 // Enabling: the new Start sets the rules in place of the running tunnel's, with no gap.
-                self.drop_tun_locally();
-            } else {
-                // Disabling: the rules must go, and only a Stop removes them, so the tunnel restarts.
-                self.disconnect().await;
+                return self.replace_tun_session().await;
             }
+            // Disabling (lift path L1: the user turns the kill switch off): the rules must go, and
+            // only a Stop removes them, so the tunnel restarts.
+            self.disconnect().await;
             self.connect().await?;
         }
         Ok(())
@@ -633,6 +633,7 @@ impl Core {
     }
 
     /// After a change of mode or kill switch: a standby that is no longer allowed ends.
+    /// Lift path L3: only reached with the kill switch off (leaving TUN is refused while it is on).
     async fn settings_changed(&mut self) {
         if plan(self.session(), UserEvent::SettingsChanged, self.standby_allowed()) == Step::Stop {
             tracing::info!("standby no longer allowed by the settings: stopping TUN");
@@ -640,12 +641,44 @@ impl Core {
         }
     }
 
+    /// The mode changed while connected: the session is started again with the new mode.
     async fn reconnect_if_connected(&mut self) -> Result<()> {
-        if self.is_connected() {
-            self.disconnect().await;
-            self.connect().await?;
+        if !self.is_connected() {
+            return Ok(());
         }
-        Ok(())
+        if matches!(self.conn, Some(Conn::Tun)) && self.kill_switch_enforced() {
+            return self.replace_tun_session().await;
+        }
+        // Not enforced (kill switch off, a Proxy session, or Linux): the normal restart. A Stop
+        // lifts pf rules only where the kill switch is off (lift path L1).
+        self.disconnect().await;
+        self.connect().await
+    }
+
+    /// Starts the TUN session again in place of the running one, for a change that needs new
+    /// rules: the kill switch turned on, or the mode changed (F5). No Stop comes first: Start
+    /// replaces the helper's rules in one step, so nothing is open in between. If the new Start
+    /// fails, the old session may still run in the helper, so it is tracked again rather than
+    /// forgotten, and the message says what is known.
+    async fn replace_tun_session(&mut self) -> Result<()> {
+        self.drop_tun_locally();
+        let Err(e) = self.connect().await else { return Ok(()) };
+        let helper = tokio::task::spawn_blocking(veil_helper::status).await.ok().and_then(Result::ok);
+        match helper {
+            Some(s) if s.running => {
+                self.conn = Some(Conn::Tun);
+                self.standby = s.standby;
+                self.tun_epoch += 1;
+                self.last_error = Some(format!(
+                    "Restarting the VPN failed ({e:#}). The VPN session that was running is still on, and is shown that way."
+                ));
+            }
+            _ => {
+                let maybe_blocked = if self.state.settings.kill_switch { " Traffic may still be blocked by the kill switch." } else { "" };
+                self.last_error = Some(format!("Restarting the VPN failed ({e:#}). The helper no longer runs a VPN session.{maybe_blocked}"));
+            }
+        }
+        Err(e)
     }
 
     pub async fn connect(&mut self) -> Result<()> {
@@ -695,6 +728,7 @@ impl Core {
                     self.drop_tun_locally();
                 }
             },
+            // Lift path L5: only when standby is not allowed, i.e. the kill switch is off.
             Step::Restart => self.disconnect().await,
             Step::Start | Step::EnterStandby | Step::Stop => {}
         }
@@ -833,18 +867,31 @@ impl Core {
                 self.standby = true;
                 self.standby_epoch += 1;
                 self.connected_at = None;
+                // The helper accepted Start, which engages the block: the "not confirmed" note is over.
+                if self.last_error.as_deref().is_some_and(|e| e.starts_with(BLOCK_UNCONFIRMED)) {
+                    self.last_error = None;
+                }
                 tracing::info!("standby before the first connection: VPN traffic blocked");
             }
             Err(e) => self.kill_switch_unavailable(&format!("{e:#}")),
         }
     }
 
-    /// The kill switch is on but could not start, so traffic is not blocked. Said out loud:
-    /// a silent failure would leave the user believing the traffic is protected.
+    /// The block could not be confirmed: the kill switch is on but the helper did not engage it.
+    /// Rules from an earlier session may still block, and nothing here checks pf, so the message
+    /// claims neither that traffic is blocked nor that it is not. The background retry (see the
+    /// helper watch in `main`) tries again.
     #[cfg(not(windows))]
     fn kill_switch_unavailable(&mut self, reason: &str) {
-        tracing::warn!("kill switch not active: {reason}");
-        self.last_error = Some(format!("The kill switch is on but not active ({reason}). Traffic is not blocked."));
+        tracing::warn!("kill switch block not confirmed: {reason}");
+        self.last_error = Some(format!("{BLOCK_UNCONFIRMED} ({reason}). Veil keeps trying in the background."));
+    }
+
+    /// The kill switch is on and no session holds the block (nothing connected, not on standby).
+    /// The helper watch in `main` calls `start_in_standby` again while this holds.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn block_missing(&self) -> bool {
+        self.standby_allowed() && self.conn.is_none()
     }
 
     /// Windows has no standby (the TUN runs inside the app).
@@ -870,17 +917,40 @@ impl Core {
 
     /// The app is quitting: everything stops, a session on standby included, and the
     /// system gets its normal network back.
+    ///
+    /// Lift path Q: an explicit quit lifts the kill switch rules. Keeping the block on quit is
+    /// the optional setting planned for phase 2; until it exists, quit always lifts.
     pub async fn quit(&mut self) {
-        // With the kill switch enforced by pf, quitting must not lift its rules: the helper
-        // stops the tunnel once this process is gone, and the block keeps the traffic in.
-        if self.kill_switch_enforced() {
-            tracing::info!("quitting with the kill switch on: its rules stay in place");
-            self.drop_tun_locally();
-            return;
-        }
         if plan(self.session(), UserEvent::Quit, self.standby_allowed()) == Step::Stop {
             self.disconnect().await;
+        } else if self.kill_switch_enforced() {
+            // Nothing connected, but rules left by an earlier session may still block.
+            lift_kill_switch().await;
         }
+    }
+
+    /// Quit for an update restart: the app is replaced and started again.
+    ///
+    /// With the kill switch enforced nothing is stopped here. This process only forgets its
+    /// session; the helper ends the tunnel when the process is gone and keeps the block until
+    /// the new app engages it again (restart path R: a restart keeps the block). Otherwise this
+    /// is `quit`. Returns true when the block was kept.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub async fn prepare_restart(&mut self) -> bool {
+        if self.kill_switch_enforced() {
+            tracing::info!("restarting with the kill switch on: its block stays in place");
+            self.drop_tun_locally();
+            return true;
+        }
+        self.quit().await;
+        false
+    }
+
+    /// With the kill switch enforced, an update downloads only through a running VPN: the
+    /// block refuses every other route, and there is no direct route for updates yet.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn update_waits_for_vpn(&self) -> bool {
+        self.kill_switch_enforced() && !self.is_connected()
     }
 
     /// The kill switch is enforced by pf rules that survive the app and helper dying. Only
@@ -919,6 +989,7 @@ impl Core {
                     }
                 }
             }
+            // Lift path L5: plan gives Stop here only without standby, i.e. the kill switch is off.
             Step::Stop => self.disconnect().await,
             // Nothing is connected, but the kill switch is on: block again, not leave the system open.
             Step::Nothing if self.conn.is_none() && self.standby_allowed() => self.start_in_standby().await,
@@ -928,6 +999,14 @@ impl Core {
 
     /// Stops everything (also a session on standby) and restores the system: quitting,
     /// switching modes, or turning the kill switch off.
+    ///
+    /// A TUN session sends `Stop`, which lifts the kill switch rules. With the kill switch on,
+    /// these are the only callers that may reach it (every lift path, see also `lift_kill_switch`):
+    /// - `quit` (path Q, an explicit quit);
+    /// - `set_kill_switch(false)` (L1), `settings_changed` (L3), `connect_inner` restart and
+    ///   `turn_off` stop (L5): all three only when standby is not allowed, i.e. the kill switch is off;
+    /// - `reconnect_if_connected`, `standby_lost` (Linux): not on macOS with the kill switch on,
+    ///   where `replace_tun_session` and `start_in_standby` are used instead.
     pub async fn disconnect(&mut self) {
         if self.conn.is_some() {
             tracing::info!("disconnecting");
@@ -994,18 +1073,32 @@ impl Core {
             return false;
         }
         // On macOS the kill switch is pf rules in the kernel, and they outlive the helper's
-        // standby. Stop would lift them and send traffic out directly, so with the kill switch
-        // still on they stay, and the user is told that the block holds.
+        // standby. Nothing is lifted here: a new standby (Start) replaces the rules in one step.
+        // The block is reported as held only once that Start has succeeded.
         if self.kill_switch_enforced() {
-            tracing::error!("the helper no longer holds the standby: kill switch rules stay in place");
+            tracing::error!("the helper no longer holds the standby: blocking again");
             self.drop_tun_locally();
-            self.last_error = Some(KILL_SWITCH_HOLDS_MSG.into());
+            self.start_in_standby().await;
+            if self.standby {
+                self.last_error = Some(KILL_SWITCH_HOLDS_MSG.into());
+            } else {
+                self.prefix_last_error("The VPN connection stopped.");
+            }
         } else {
+            // Linux, or the kill switch off: the standby is the whole kill switch, so Stop ends it
+            // (lift path L3-linux; with the kill switch off, L1).
             tracing::error!("the helper no longer holds the standby: stopping TUN");
             self.disconnect().await;
             self.last_error = Some(STANDBY_LOST_MSG.into());
         }
         true
+    }
+
+    /// Puts `prefix` in front of the message shown now.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    fn prefix_last_error(&mut self, prefix: &str) {
+        let rest = self.last_error.take().unwrap_or_default();
+        self.last_error = Some(format!("{prefix} {rest}").trim_end().to_string());
     }
 
     /// Forgets the TUN connection without telling the helper. Used where the helper already
@@ -1029,21 +1122,26 @@ impl Core {
         if self.tun_token() != Some(token) {
             return false;
         }
-        tracing::error!("the TUN helper stopped while connected: disconnecting");
+        tracing::error!("the TUN helper stopped while connected: dropping the session");
         // Do not call disconnect(): it sends Stop, and Stop lifts the kill switch rules. The
         // helper has already stopped its TUN, and the rules must stay until standby takes over.
         self.drop_tun_locally();
         if self.standby_allowed() {
             self.start_in_standby().await;
+            if self.standby {
+                self.last_error = Some(
+                    "The TUN tunnel stopped unexpectedly. Kill switch kept VPN traffic blocked; connect again.".into(),
+                );
+            } else {
+                // start_in_standby has said why the block is not confirmed; the retry goes on.
+                self.prefix_last_error("The TUN tunnel stopped unexpectedly.");
+            }
         } else {
-            // No kill switch wanted any more: the rules must go, or nothing could reach the network.
+            // Lift path L4: only with the kill switch off. The rules must go, or nothing could
+            // reach the network.
             lift_kill_switch().await;
+            self.last_error = Some("The TUN tunnel stopped unexpectedly and Veil disconnected. Connect again.".into());
         }
-        self.last_error = Some(if self.standby {
-            "The TUN tunnel stopped unexpectedly. Kill switch kept VPN traffic blocked; connect again.".into()
-        } else {
-            "The TUN tunnel stopped unexpectedly and Veil disconnected. Connect again.".into()
-        });
         true
     }
 
@@ -1162,6 +1260,10 @@ pub const STANDBY_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "l
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 const STANDBY_LOST_MSG: &str = "Standby ended: the TUN helper stopped. Rule sites are no longer blocked.";
+
+/// Start of the message for a kill switch block that the helper has not confirmed (macOS and Linux).
+#[cfg_attr(windows, allow(dead_code))]
+const BLOCK_UNCONFIRMED: &str = "The kill switch is on, but Veil has not confirmed that traffic is blocked";
 
 /// The helper lost its standby, but the kill switch rules are still in the packet filter.
 const KILL_SWITCH_HOLDS_MSG: &str = "The VPN connection stopped. The kill switch keeps traffic blocked: connect again, or turn the kill switch off to restore the network.";
@@ -1425,9 +1527,12 @@ impl Core {
     }
 }
 
-/// The helper ships next to the app binary (Contents/MacOS in the bundle).
-/// Lifts the helper's kill switch rules. Stop also tears down a TUN if one runs, so call it
-/// only when no session is meant to stay on standby. Failures are logged, not shown.
+/// Lifts the helper's kill switch rules by sending `Stop`, which also tears down a TUN if one
+/// runs. Failures are logged, not shown. Every call site is a lift path, and its condition:
+/// - L1 `set_kill_switch(false)` with nothing connected: the user turned the kill switch off;
+/// - Q `quit` with the kill switch enforced and nothing connected: an explicit quit;
+/// - L4 `tun_lost` with the kill switch off: no standby wanted any more.
+/// Nothing else sends `Stop` (see `disconnect`). The update path never lifts (path R).
 #[cfg(not(windows))]
 async fn lift_kill_switch() {
     match tokio::task::spawn_blocking(|| veil_helper::call(&veil_helper::Request::Stop)).await {
@@ -1440,6 +1545,7 @@ async fn lift_kill_switch() {
 #[cfg(windows)]
 async fn lift_kill_switch() {}
 
+/// The helper ships next to the app binary (Contents/MacOS in the bundle).
 #[cfg(not(windows))]
 fn helper_binary() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
@@ -1607,6 +1713,21 @@ mod standby_tests {
         assert_eq!(snap["connected"], false);
         assert_eq!(snap["standby"], false);
         assert_eq!(snap["kill_switch"], true);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The background retry runs only while the kill switch is on in TUN mode and nothing is connected.
+    #[test]
+    fn block_missing_only_with_the_kill_switch_in_tun_mode() {
+        use veil_config::store::{ConnectionMode, Store};
+        let dir = std::env::temp_dir().join(format!("veil-block-missing-{}", uuid::Uuid::new_v4()));
+        let mut core = super::Core::open_store(Store::open(&dir).unwrap()).unwrap();
+        core.state.settings.mode = ConnectionMode::Proxy;
+        assert!(!core.block_missing(), "kill switch off");
+        core.state.settings.kill_switch = true;
+        assert!(!core.block_missing(), "kill switch on, but not TUN mode");
+        core.state.settings.mode = ConnectionMode::Tun;
+        assert_eq!(core.block_missing(), super::STANDBY_AVAILABLE);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

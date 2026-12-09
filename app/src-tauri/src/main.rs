@@ -152,6 +152,22 @@ async fn set_launch_at_login(core: CoreState<'_>, enabled: bool) -> Result<(), S
     core.lock().await.set_launch_at_login(enabled).map_err(msg)
 }
 
+/// The kill switch is on but no session holds the block: tries to establish it again (a Start on
+/// standby). A failure stays in the core's last error; nothing is lifted here.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn retry_block(handle: &AppHandle) {
+    {
+        let core = handle.state::<Mutex<Core>>();
+        let mut c = core.lock().await;
+        if !c.block_missing() {
+            return;
+        }
+        c.start_in_standby().await;
+    }
+    update_tray(handle).await;
+    let _ = tauri::Emitter::emit(handle, "state-changed", ());
+}
+
 /// Right after the app starts: connect (setting "Connect when Veil opens"), or, with the kill
 /// switch on, bring the tunnel up on standby. Right after login the network may not be up yet,
 /// so a failed connect is tried again a few times.
@@ -815,6 +831,9 @@ fn main() {
                     }
                     let mut watched: Option<WatchTarget> = None;
                     let mut failures = 0;
+                    // While nothing is watched, the kill switch block is tried again every this many ticks.
+                    const BLOCK_RETRY_TICKS: u32 = 5;
+                    let mut idle_ticks: u32 = 0;
                     loop {
                         tokio::time::sleep(STANDBY_CHECK_EVERY).await;
                         if EXITING.load(std::sync::atomic::Ordering::SeqCst) {
@@ -831,7 +850,13 @@ fn main() {
                             watched = target;
                             failures = 0;
                         }
-                        let Some(target) = target else { continue };
+                        let Some(target) = target else {
+                            idle_ticks = idle_ticks.wrapping_add(1);
+                            if idle_ticks.is_multiple_of(BLOCK_RETRY_TICKS) {
+                                retry_block(&handle).await;
+                            }
+                            continue;
+                        };
                         let query = tokio::task::spawn_blocking(veil_helper::status);
                         let reply = match tokio::time::timeout(Duration::from_secs(10), query).await {
                             Ok(Ok(Ok(s))) => StandbyReply::Status { running: s.running, standby: s.standby },

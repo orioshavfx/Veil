@@ -668,9 +668,19 @@ $('install-update').onclick = () => {
   if (installing) return;
   // A connection is being set up: the backend refuses too, say it here first.
   if (busy) { toast('Wait until Veil has finished connecting, then install the update.', true); return; }
+  // With the kill switch on (TUN mode), the update downloads through the running VPN and the
+  // block stays while Veil restarts. Without a connection it waits: say so instead of asking.
+  const enforced = Boolean(state?.kill_switch && state?.standby_available && state?.mode === 'tun');
+  if (enforced && !state?.connected) {
+    toast('The update waits for the VPN connection. Connect, then install the update.', true);
+    return;
+  }
   // Installing stops the VPN (a standby too): ask first, inline (window.confirm would block
   // the webview).
   if (state?.connected || state?.standby) {
+    $('update-confirm-text').textContent = enforced
+      ? 'Veil restarts to install the update. The VPN stops with the restart, and the kill switch keeps traffic blocked until Veil is open again. Install anyway?'
+      : 'This turns the VPN off, protection (kill switch) will be off until you connect again. Install anyway?';
     confirming = true;
     renderUpdates();
     $('update-confirm-no').focus();
