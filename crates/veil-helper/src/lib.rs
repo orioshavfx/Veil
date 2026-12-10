@@ -68,6 +68,9 @@ pub enum Request {
     /// Kill switch: `on` keeps TUN, routes and DNS but refuses every connection that would go
     /// through the VPN (and closes those open through it); `off` lets them through again.
     Standby { on: bool },
+    /// Re-resolves the server (its name, unpinned) and moves the running session to the new
+    /// addresses, without restarting TUN or lifting the kill switch. Only while a session runs.
+    Reconnect { server: Box<ServerConfig> },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -93,6 +96,28 @@ pub struct Status {
     /// GitHub direct downloads are on (see [`Request::GithubDirect`]).
     #[serde(default)]
     pub github_direct: bool,
+    /// The running tunnel is stalled: the VPN has not answered for [`STALL_AFTER`]-long while
+    /// connections were attempted (see `veil_engine::Health`).
+    #[serde(default)]
+    pub stalled: bool,
+    /// Milliseconds since the VPN last answered; None before its first answer.
+    #[serde(default)]
+    pub server_silent_ms: Option<u64>,
+    /// Connections opened since the VPN last answered.
+    #[serde(default)]
+    pub unanswered: u32,
+    /// Failed connection attempts to the VPN since it last answered.
+    #[serde(default)]
+    pub proxy_failures: u32,
+    /// The addresses the engine dials, as `ip:port`. Empty without the kill switch.
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+    /// Where `endpoints` came from: `"fresh"`, `"cached"` or `"saved"`. None without endpoints.
+    #[serde(default)]
+    pub endpoints_source: Option<String>,
+    /// Why the addresses are not fresh: the resolver's error, set while the source is `"cached"`.
+    #[serde(default)]
+    pub resolve_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +127,9 @@ pub enum Response {
     Status(Status),
     /// A file downloaded by [`Request::FetchGithub`]: its path and size.
     Fetched { path: String, bytes: u64 },
+    /// The session now dials `endpoints` (`ip:port`). `cached` when the name could not be
+    /// resolved and the last address for the same host and port was used; `resolve_error` says why.
+    Reconnected { endpoints: Vec<String>, cached: bool, resolve_error: Option<String> },
     Error { message: String },
 }
 
@@ -232,6 +260,68 @@ mod tests {
         let back: Status = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
         assert_eq!(back.block.as_deref(), Some("held"));
         assert!(back.persist_armed && back.github_direct);
+    }
+
+    #[test]
+    fn status_from_an_older_helper_reads_without_stall_fields() {
+        // A Status from a helper that predates the liveness fields: they take their defaults.
+        let old = r#"{"version":"2.0.0+x","binary_hash":"ab","running":true,"upload":1,"download":2,"standby":false,"block":"session","persist_armed":true,"github_direct":false}"#;
+        let s: Status = serde_json::from_str(old).unwrap();
+        assert!(s.running && !s.stalled);
+        assert_eq!(s.server_silent_ms, None);
+        assert_eq!((s.unanswered, s.proxy_failures), (0, 0));
+        assert!(s.endpoints.is_empty() && s.endpoints_source.is_none() && s.resolve_error.is_none());
+    }
+
+    #[test]
+    fn status_liveness_fields_round_trip() {
+        let new = Status {
+            running: true,
+            stalled: true,
+            server_silent_ms: Some(46_000),
+            unanswered: 4,
+            proxy_failures: 3,
+            endpoints: vec!["203.0.113.7:443".into(), "[2001:db8::7]:443".into()],
+            endpoints_source: Some("cached".into()),
+            resolve_error: Some("resolve vpn.example: timeout".into()),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&Response::Status(new)).unwrap();
+        let Response::Status(back) = serde_json::from_str(&text).unwrap() else { panic!("status expected") };
+        assert!(back.stalled);
+        assert_eq!(back.server_silent_ms, Some(46_000));
+        assert_eq!((back.unanswered, back.proxy_failures), (4, 3));
+        assert_eq!(back.endpoints, ["203.0.113.7:443", "[2001:db8::7]:443"]);
+        assert_eq!(back.endpoints_source.as_deref(), Some("cached"));
+        assert_eq!(back.resolve_error.as_deref(), Some("resolve vpn.example: timeout"));
+    }
+
+    #[test]
+    fn reconnect_request_and_reply_json() {
+        let server = ServerConfig {
+            address: "vpn.example".into(),
+            port: 443,
+            protocol: veil_config::Protocol::Hysteria2 { auth: "a".into(), obfs_password: None },
+            transport: veil_config::Transport::Tcp,
+            security: veil_config::Security::None,
+        };
+        let req = serde_json::to_string(&Request::Reconnect { server: Box::new(server) }).unwrap();
+        assert!(req.starts_with(r#"{"cmd":"reconnect","server":{"#), "{req}");
+        assert!(matches!(serde_json::from_str(&req).unwrap(), Request::Reconnect { ref server } if server.address == "vpn.example"));
+        // A reply that says the name was not resolved and the cached address was used.
+        let reply = Response::Reconnected {
+            endpoints: vec!["203.0.113.7:443".into()],
+            cached: true,
+            resolve_error: Some("resolve vpn.example: timeout".into()),
+        };
+        let text = serde_json::to_string(&reply).unwrap();
+        assert!(text.starts_with(r#"{"result":"reconnected""#), "{text}");
+        let Response::Reconnected { endpoints, cached, resolve_error } = serde_json::from_str(&text).unwrap() else {
+            panic!("reconnected expected")
+        };
+        assert_eq!(endpoints, ["203.0.113.7:443"]);
+        assert!(cached);
+        assert!(resolve_error.is_some());
     }
 
     #[test]

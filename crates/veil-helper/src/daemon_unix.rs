@@ -45,6 +45,14 @@ struct State {
     github_ips: Vec<IpAddr>,
     /// "Block after reboot" is armed: killswitch.json exists and was accepted.
     persist_armed: bool,
+    /// The addresses the engine dials (what `Status.endpoints` reports). Empty without the kill switch.
+    endpoints: Vec<(IpAddr, u16)>,
+    /// Where `endpoints` came from.
+    endpoints_source: Source,
+    /// Why the source is not fresh: the resolver's error, while the source is `Cached`.
+    resolve_error: Option<String>,
+    /// The one-time re-resolution after a start from Boot (see `settle_after_boot`).
+    settle: Option<tokio::task::JoinHandle<()>>,
 }
 
 struct ServerCache {
@@ -53,17 +61,64 @@ struct ServerCache {
     endpoints: Vec<(IpAddr, u16)>,
 }
 
-/// The endpoints the kill switch lets through for one server.
+/// Where the endpoints of a session came from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum Source {
+    /// Resolved just now, over the physical interface.
+    #[default]
+    Fresh,
+    /// The name did not resolve: the last address of the same host and port is used.
+    Cached { error: String },
+    /// Start from Boot: the addresses saved in killswitch.json (root has no DNS at boot).
+    Saved,
+}
+
+impl Source {
+    /// The name `Status.endpoints_source` carries.
+    fn as_str(&self) -> &'static str {
+        match self {
+            Source::Fresh => "fresh",
+            Source::Cached { .. } => "cached",
+            Source::Saved => "saved",
+        }
+    }
+}
+
+/// The endpoints the kill switch lets through for one server, and where they came from.
 struct Resolved {
     list: Vec<(IpAddr, u16)>,
-    /// Resolved just now (as opposed to taken from a cache): the saved addresses may be refreshed.
-    fresh: bool,
+    source: Source,
+}
+
+/// Seconds after a start from Boot before the name is resolved again (open question 3).
+const SETTLE_AFTER: Duration = Duration::from_secs(10);
+
+/// The endpoints for `fresh` (the name's usable addresses, or why they could not be had) and the
+/// cache of the last usable answer. Pure: the caller records the result. Fresh addresses win.
+/// When resolution fails, the cache serves only for the same host and port, and the failure is
+/// kept as `Cached { error }`. A fresh answer with no usable address is an error on its own.
+fn choose_endpoints(
+    fresh: Result<Vec<(IpAddr, u16)>, String>,
+    cache: Option<&ServerCache>,
+    host: &str,
+    port: u16,
+) -> Result<Resolved> {
+    match fresh {
+        Ok(list) if list.is_empty() => bail!("{host}: no usable address"),
+        Ok(list) => Ok(Resolved { list, source: Source::Fresh }),
+        Err(error) => match cache {
+            Some(c) if c.host == host && c.port == port => {
+                Ok(Resolved { list: c.endpoints.clone(), source: Source::Cached { error } })
+            }
+            _ => bail!("{error}"),
+        },
+    }
 }
 
 /// The endpoints the kill switch lets through for `server`. The name is resolved by the helper
 /// itself, over the physical interface (`veil_engine::tun::resolve_server`). The system resolver
 /// is never used: while a TUN is up it answers with fake addresses. If resolution fails, the last
-/// usable answer for the same host and port is used.
+/// usable answer for the same host and port is used (see `choose_endpoints`).
 ///
 /// In the Boot phase no name can be resolved (root DNS is not allowed), so the addresses saved in
 /// killswitch.json are used for the same port. A literal address always resolves to itself.
@@ -76,26 +131,48 @@ async fn endpoints_for(shared: &Shared, server: &ServerConfig) -> Result<Resolve
         && file.port == port
     {
         tracing::info!("boot block: using the saved addresses of {host}");
-        return Ok(Resolved { list: file.endpoints(), fresh: false });
+        return Ok(Resolved { list: file.endpoints(), source: Source::Saved });
     }
     let fresh = match veil_engine::tun::resolve_server(&host, port).await {
         Ok(ips) => killswitch::usable_endpoints(&ips, port).map_err(|e| format!("{host}: {e}")),
         Err(e) => Err(format!("resolve {host}: {e}")),
     };
     let mut s = shared.lock().await;
-    match fresh {
-        Ok(list) => {
-            s.server_cache = Some(ServerCache { host, port, endpoints: list.clone() });
-            Ok(Resolved { list, fresh: true })
-        }
-        Err(e) => match &s.server_cache {
-            Some(c) if c.host == host && c.port == port => {
-                tracing::warn!("{e}; using the last address of {host}");
-                Ok(Resolved { list: c.endpoints.clone(), fresh: false })
-            }
-            _ => bail!("{e}"),
-        },
+    let resolved = choose_endpoints(fresh, s.server_cache.as_ref(), &host, port)?;
+    match &resolved.source {
+        Source::Fresh => s.server_cache = Some(ServerCache { host, port, endpoints: resolved.list.clone() }),
+        Source::Cached { error } => tracing::warn!("{error}; using the last address of {host}"),
+        Source::Saved => {}
     }
+    Ok(resolved)
+}
+
+/// The addresses of `list`, without ports (what the engine dials; the port is the server's).
+fn ips_of(list: &[(IpAddr, u16)]) -> Vec<IpAddr> {
+    list.iter().map(|(ip, _)| *ip).collect()
+}
+
+/// Records the endpoints the engine now dials, for `Status`.
+fn remember_endpoints(s: &mut State, resolved: &Resolved) {
+    s.endpoints = resolved.list.clone();
+    s.endpoints_source = resolved.source.clone();
+    s.resolve_error = match &resolved.source {
+        Source::Cached { error } => Some(error.clone()),
+        _ => None,
+    };
+}
+
+/// Forgets the endpoints: no engine dials them any more.
+fn forget_endpoints(s: &mut State) {
+    s.endpoints.clear();
+    s.endpoints_source = Source::default();
+    s.resolve_error = None;
+}
+
+/// The rules for `block` with its servers replaced by `list`. Phase, gateway and GitHub addresses
+/// stay as they are (as `Engaged::new` keeps them for the phase).
+fn reconnect_block(block: &Engaged, list: Vec<(IpAddr, u16)>, github: &[IpAddr]) -> Engaged {
+    Engaged::new(block.phase.clone(), list, block.gateway, github.to_vec())
 }
 
 /// The physical gateway if the default route is not the TUN's right now, otherwise the last one seen.
@@ -196,6 +273,10 @@ async fn stop(state: &mut State) {
     if let Some(w) = state.watcher.take() {
         w.abort();
     }
+    if let Some(t) = state.settle.take() {
+        t.abort();
+    }
+    forget_endpoints(state);
     if let Some(engine) = state.engine.take() {
         engine.stop().await;
     }
@@ -489,6 +570,7 @@ async fn stage_geo(geo_dir: PathBuf, uid: u32) -> Result<PathBuf> {
 /// After the engine is gone (the client exited, or its TUN died): a Session block becomes Held.
 /// The block never goes to Off here; only an explicit Stop lifts it.
 async fn hold_after_engine_stop(s: &mut State) {
+    forget_endpoints(s);
     let Some(block) = s.block.clone() else { return };
     if !matches!(block.phase, Phase::Session { .. }) {
         return;
@@ -655,6 +737,92 @@ async fn boot_block(shared: &Shared) {
     }
 }
 
+/// Moves the running engine to `resolved`. The kill switch goes first: pf must hold the new
+/// addresses before the engine dials them, and the states of addresses that left the rules are
+/// killed by the rules change (`killswitch::state_action`). Nothing is stopped or lifted.
+async fn repin(shared: &Shared, server: &ServerConfig, resolved: &Resolved) -> Result<()> {
+    let mut s = shared.lock().await;
+    if s.engine.is_none() {
+        bail!("not running");
+    }
+    if let Some(block) = s.block.clone() {
+        let next = reconnect_block(&block, resolved.list.clone(), &s.github_ips);
+        engage(&mut s, next).await.context("kill switch")?;
+    }
+    let Some(engine) = s.engine.as_ref() else { bail!("not running") };
+    engine.set_server_endpoints(server.clone(), ips_of(&resolved.list)).await?;
+    remember_endpoints(&mut s, resolved);
+    Ok(())
+}
+
+/// `Request::Reconnect`: resolves the server again and dials the addresses found, while the
+/// tunnel stays up. Any failure changes nothing (apart from the cache of the last address).
+async fn reconnect(shared: &Shared, server: ServerConfig) -> Response {
+    {
+        let s = shared.lock().await;
+        if s.engine.is_none() {
+            return Response::Error { message: "not running".into() };
+        }
+        if s.block.as_ref().is_some_and(|b| !matches!(b.phase, Phase::Session { .. })) {
+            return Response::Error { message: "kill switch: the tunnel is not up".into() };
+        }
+    }
+    let resolved = match endpoints_for(shared, &server).await {
+        Ok(r) => r,
+        Err(e) => return Response::Error { message: format!("cannot resolve the server: {e:#}") },
+    };
+    if let Err(e) = repin(shared, &server, &resolved).await {
+        return Response::Error { message: format!("{e:#}") };
+    }
+    if matches!(resolved.source, Source::Fresh)
+        && let Err(e) = killswitch::refresh_persist(&resolved.list)
+    {
+        tracing::warn!("block after reboot: cannot update killswitch.json: {e:#}");
+    }
+    Response::Reconnected {
+        endpoints: resolved.list.iter().map(|(ip, port)| SocketAddr::new(*ip, *port).to_string()).collect(),
+        cached: matches!(resolved.source, Source::Cached { .. }),
+        resolve_error: match &resolved.source {
+            Source::Cached { error } => Some(error.clone()),
+            _ => None,
+        },
+    }
+}
+
+/// Once, `SETTLE_AFTER` after a start from Boot: the saved addresses were never checked against
+/// DNS. Resolves the name again. If the tunnel is stalled and the answer is fresh, dials it;
+/// otherwise only the source becomes fresh. Cancelled by `stop`.
+async fn settle_after_boot(shared: Shared, server: ServerConfig) {
+    tokio::time::sleep(SETTLE_AFTER).await;
+    let resolved = match endpoints_for(&shared, &server).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("re-resolving {} after boot: {e:#}", server.address);
+            return;
+        }
+    };
+    if !matches!(resolved.source, Source::Fresh) {
+        return;
+    }
+    let stalled = {
+        let s = shared.lock().await;
+        let Some(engine) = s.engine.as_ref() else { return };
+        engine.health().stalled
+    };
+    if stalled {
+        tracing::warn!("tunnel stalled on the saved addresses: dialling the fresh ones");
+        if let Err(e) = repin(&shared, &server, &resolved).await {
+            tracing::warn!("re-pinning after boot: {e:#}");
+        }
+        return;
+    }
+    let mut s = shared.lock().await;
+    if s.engine.is_some() {
+        s.endpoints_source = Source::Fresh;
+        s.resolve_error = None;
+    }
+}
+
 async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Response {
     match req {
         Request::Status => {
@@ -667,6 +835,8 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             let (upload, download) = s.engine.as_ref().map_or((0, 0), |e| {
                 (e.stats().upload.load(Ordering::Relaxed), e.stats().download.load(Ordering::Relaxed))
             });
+            let health = s.engine.as_ref().map(Engine::health).unwrap_or_default();
+            let has_endpoints = !s.endpoints.is_empty();
             Response::Status(Status {
                 version: VERSION.into(),
                 binary_hash: s.binary_hash.clone(),
@@ -677,6 +847,13 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 block: Some(s.block.as_ref().map_or("off", |b| b.phase.name()).to_string()),
                 persist_armed: s.persist_armed,
                 github_direct: s.github_on,
+                stalled: health.stalled,
+                server_silent_ms: health.silent_ms,
+                unanswered: health.unanswered,
+                proxy_failures: health.failures,
+                endpoints: s.endpoints.iter().map(|(ip, port)| SocketAddr::new(*ip, *port).to_string()).collect(),
+                endpoints_source: has_endpoints.then(|| s.endpoints_source.as_str().to_string()),
+                resolve_error: s.resolve_error.clone(),
             })
         }
         Request::Standby { on } => {
@@ -716,25 +893,30 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             {
                 return Response::Error { message: format!("{e:#}") };
             }
+            let new_server = server.is_some();
             if let Some(server) = server {
-                // With the block on, the engine dials the resolved address and keeps the host name.
-                let config = match &endpoints {
-                    Some(ep) => server.pinned(ep.list[0].0),
-                    None => *server,
+                // With the block on, the engine dials every resolved address and keeps the host name.
+                let result = match &endpoints {
+                    Some(ep) => engine.set_server_endpoints(*server, ips_of(&ep.list)).await,
+                    None => engine.set_server(*server).await,
                 };
-                if let Err(e) = engine.set_server(config).await {
+                if let Err(e) = result {
                     return Response::Error { message: format!("{e:#}") };
                 }
+            }
+            if new_server && endpoints.is_none() {
+                forget_endpoints(&mut s);
             }
             // The new endpoints replace the old ones in one load, after the engine uses them.
             if let Some(ep) = endpoints {
                 if let Some(block) = s.block.clone() {
-                    let next = Engaged::new(block.phase.clone(), ep.list.clone(), block.gateway, s.github_ips.clone());
+                    let next = reconnect_block(&block, ep.list.clone(), &s.github_ips);
                     if let Err(e) = engage(&mut s, next).await {
                         return Response::Error { message: format!("kill switch: {e:#}") };
                     }
                 }
-                if ep.fresh
+                remember_endpoints(&mut s, &ep);
+                if matches!(ep.source, Source::Fresh)
                     && let Err(e) = killswitch::refresh_persist(&ep.list)
                 {
                     tracing::warn!("block after reboot: cannot update killswitch.json: {e:#}");
@@ -742,6 +924,7 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             }
             Response::Ok
         }
+        Request::Reconnect { server } => reconnect(shared, *server).await,
         Request::Release => {
             let mut s = shared.lock().await;
             stop(&mut s).await;
@@ -852,6 +1035,7 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             }
         }
         Request::Start { server, routing, geo_dir, mixed_port, routes, standby, killswitch } => {
+            let server: ServerConfig = *server;
             let geo_dir = match stage_geo(geo_dir, uid).await {
                 Ok(d) => d,
                 Err(e) => return Response::Error { message: format!("{e:#}") },
@@ -876,11 +1060,6 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             };
             let gateway = if kill { gateway_now(shared).await } else { None };
             let mut s = shared.lock().await;
-            // The engine dials the resolved address and keeps the host name for SNI and Host.
-            let config_server = match &endpoints {
-                Some(ep) => server.pinned(ep.list[0].0),
-                None => *server,
-            };
             // Replace, never remove first: with the kill switch, the server-only rules (phase Boot)
             // go in as one load before the old engine stops, so only the VPN server is reachable
             // from then on. Without it, rules left by an earlier helper process must not keep the
@@ -901,10 +1080,12 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             stop(&mut s).await;
             let config = EngineConfig {
                 listen: SocketAddr::from(([127, 0, 0, 1], mixed_port)),
-                server: config_server,
+                server: server.clone(),
                 routing,
                 geo_dir,
                 tun: Some(TunOptions { mtu: 1500, dns_backup, routes }),
+                // The engine dials every resolved address and keeps the host name for SNI and Host.
+                endpoints: endpoints.as_ref().map(|ep| ips_of(&ep.list)),
             };
             match Engine::start_with_standby(config, standby).await {
                 Ok(engine) => {
@@ -925,7 +1106,11 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                             stop(&mut s).await;
                             return Response::Error { message: format!("kill switch: {e:#}") };
                         }
-                        if endpoints.fresh
+                        remember_endpoints(&mut s, &endpoints);
+                        if matches!(endpoints.source, Source::Saved) {
+                            s.settle = Some(tokio::spawn(settle_after_boot(shared.clone(), server.clone())));
+                        }
+                        if matches!(endpoints.source, Source::Fresh)
                             && let Err(e) = killswitch::refresh_persist(&endpoints.list)
                         {
                             tracing::warn!("block after reboot: cannot update killswitch.json: {e:#}");
@@ -1063,6 +1248,112 @@ pub async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn cache(host: &str, port: u16, ips: &[&str]) -> ServerCache {
+        ServerCache { host: host.into(), port, endpoints: ips.iter().map(|s| (ip(s), port)).collect() }
+    }
+
+    #[test]
+    fn choose_fresh_wins_over_the_cache() {
+        let c = cache("vpn.example", 443, &["203.0.113.7"]);
+        let fresh = vec![(ip("203.0.113.8"), 443)];
+        let got = choose_endpoints(Ok(fresh.clone()), Some(&c), "vpn.example", 443).unwrap();
+        assert_eq!(got.list, fresh);
+        assert_eq!(got.source, Source::Fresh);
+        // Without a cache a fresh answer is the same.
+        let got = choose_endpoints(Ok(fresh.clone()), None, "vpn.example", 443).unwrap();
+        assert_eq!((got.list, got.source), (fresh, Source::Fresh));
+    }
+
+    #[test]
+    fn choose_failure_with_cache_for_same_host_and_port_is_cached() {
+        let c = cache("vpn.example", 443, &["203.0.113.7", "2001:db8::7"]);
+        let got = choose_endpoints(Err("resolve vpn.example: timeout".into()), Some(&c), "vpn.example", 443).unwrap();
+        assert_eq!(got.list, c.endpoints);
+        assert_eq!(got.source, Source::Cached { error: "resolve vpn.example: timeout".into() });
+        assert_eq!(got.source.as_str(), "cached");
+    }
+
+    #[test]
+    fn choose_failure_with_cache_for_other_host_or_port_is_an_error() {
+        let other_host = cache("other.example", 443, &["203.0.113.7"]);
+        assert!(choose_endpoints(Err("resolve vpn.example: x".into()), Some(&other_host), "vpn.example", 443).is_err());
+        let other_port = cache("vpn.example", 8443, &["203.0.113.7"]);
+        assert!(choose_endpoints(Err("resolve vpn.example: x".into()), Some(&other_port), "vpn.example", 443).is_err());
+        assert!(choose_endpoints(Err("resolve vpn.example: x".into()), None, "vpn.example", 443).is_err());
+    }
+
+    #[test]
+    fn choose_fresh_without_usable_address_is_an_error() {
+        let c = cache("vpn.example", 443, &["203.0.113.7"]);
+        assert!(choose_endpoints(Ok(Vec::new()), Some(&c), "vpn.example", 443).is_err());
+        assert!(choose_endpoints(Ok(Vec::new()), None, "vpn.example", 443).is_err());
+    }
+
+    #[test]
+    fn source_names_match_the_status_field() {
+        assert_eq!(Source::Fresh.as_str(), "fresh");
+        assert_eq!(Source::Saved.as_str(), "saved");
+        assert_eq!(Source::Cached { error: String::new() }.as_str(), "cached");
+    }
+
+    fn held_block(github: Vec<IpAddr>) -> Engaged {
+        Engaged::new(Phase::Held, vec![(ip("203.0.113.7"), 443)], Some("192.168.1.1".parse().unwrap()), github)
+    }
+
+    fn session_block() -> Engaged {
+        Engaged::new(
+            Phase::Session { tun: "utun4".into() },
+            vec![(ip("203.0.113.7"), 443)],
+            Some("192.168.1.1".parse().unwrap()),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn reconnect_block_keeps_phase_gateway_and_github() {
+        let gh = vec![ip("140.82.112.3")];
+        let block = held_block(gh.clone());
+        let next = reconnect_block(&block, vec![(ip("203.0.113.8"), 443)], &gh);
+        assert_eq!(next.phase, block.phase);
+        assert_eq!(next.gateway, block.gateway);
+        assert_eq!(next.github, gh);
+        assert_eq!(next.servers, vec![(ip("203.0.113.8"), 443)]);
+
+        let block = session_block();
+        let next = reconnect_block(&block, vec![(ip("203.0.113.8"), 443)], &[]);
+        assert_eq!(next.phase, Phase::Session { tun: "utun4".into() });
+        assert_eq!(next.gateway, block.gateway);
+        assert!(next.github.is_empty());
+        assert!(next.loaded.is_empty(), "the rules are not loaded yet");
+    }
+
+    #[test]
+    fn reconnect_rules_name_the_new_address_only() {
+        let block = session_block();
+        let next = reconnect_block(&block, vec![(ip("203.0.113.8"), 443)], &[]);
+        let r = killswitch::render(&next);
+        assert!(r.contains("pass out quick inet proto { tcp udp } to 203.0.113.8 port 443 keep state"));
+        assert!(!r.contains("203.0.113.7"), "the old address is no longer allowed");
+        assert!(r.trim_end().ends_with("block drop quick all"));
+        // Only the servers changed: everything else the block allows is the same.
+        let rest = |e: &Engaged| -> std::collections::BTreeSet<killswitch::Allow> {
+            e.allowed().into_iter().filter(|a| !matches!(a, killswitch::Allow::Endpoint(..))).collect()
+        };
+        assert_eq!(rest(&next), rest(&block));
+    }
+
+    #[test]
+    fn reconnect_removes_only_the_old_address_states() {
+        let block = session_block();
+        let next = reconnect_block(&block, vec![(ip("203.0.113.8"), 443)], &[]);
+        let action = killswitch::state_action(Some(&block.allowed()), &next.allowed());
+        assert_eq!(action, killswitch::StateAction::KillHosts(vec![ip("203.0.113.7")]));
+    }
 
     /// Unique directory under the current user's home, removed on drop.
     struct TmpDir(PathBuf);
