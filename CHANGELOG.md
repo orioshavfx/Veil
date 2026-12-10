@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.0-alpha.3
+
+### Fixed
+
+- Kill switch (macOS, TUN): when the server stopped answering, reconnecting was blocked until the
+  kill switch was turned off. The helper now gives the engine the server's whole address list, not
+  only the first address, and reconnects through "Reconnect" without lifting the block.
+- Veil detects a server that does not answer ("server not responding") and offers "Reconnect" in
+  the window and the tray. It reconnects by itself at most once per episode, 60 s apart.
+- If the server can only be reached at its last known address, Veil says so instead of doing it silently.
+
+### Added
+
+- Settings → Startup: "Hide the Dock icon" (macOS). Off by default. Veil stays in the menu bar.
+
 ## Unreleased
 
 ### Added
