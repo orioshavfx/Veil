@@ -124,6 +124,8 @@ pub struct HysteriaClient {
     session: Mutex<Option<Session>>,
     /// Interface pinning for this client only (pings bypassing other VPNs).
     pin: Option<dial::Bypass>,
+    /// Addresses to dial instead of resolving `address` (see [`Self::with_fixed`]).
+    fixed: Option<Vec<SocketAddr>>,
 }
 
 impl HysteriaClient {
@@ -177,12 +179,20 @@ impl HysteriaClient {
             obfs: obfs_password.map(salamander::Salamander::new),
             session: Mutex::new(None),
             pin: None,
+            fixed: None,
         })
     }
 
     /// Sends everything over the given physical interface, whatever the routes say.
     pub fn pinned(mut self, pin: dial::Bypass) -> Self {
         self.pin = Some(pin);
+        self
+    }
+
+    /// Dials these addresses instead of resolving the server's name. The name still gives the
+    /// TLS server name.
+    pub fn with_fixed(mut self, addrs: Vec<SocketAddr>) -> Self {
+        self.fixed = Some(addrs);
         self
     }
 
@@ -238,17 +248,28 @@ impl HysteriaClient {
         r
     }
 
-    async fn connect_session_inner(&self) -> io::Result<Session> {
-        let target = Address::from_host(&self.address, self.port);
-        let mut addrs = match &self.pin {
-            Some(pin) => dial::resolve_with(&target, Some(pin)).await,
-            None => dial::resolve(&target).await,
-        }
-        .map_err(|e| stage("resolve", format!("{}:{}", self.address, self.port), e))?;
+    /// The addresses to dial, IPv4 first: the fixed ones if set, else the resolved host name.
+    async fn candidates(&self) -> io::Result<Vec<SocketAddr>> {
+        let mut addrs = match &self.fixed {
+            Some(fixed) => fixed.clone(),
+            None => {
+                let target = Address::from_host(&self.address, self.port);
+                match &self.pin {
+                    Some(pin) => dial::resolve_with(&target, Some(pin)).await,
+                    None => dial::resolve(&target).await,
+                }
+                .map_err(|e| stage("resolve", format!("{}:{}", self.address, self.port), e))?
+            }
+        };
         // IPv4 first (stable sort): a dead AAAA must not cost a full handshake timeout
         // before the working A record is tried (Windows resolvers list IPv6 first).
         addrs.sort_by_key(|a| a.is_ipv6());
         tracing::info!("hysteria: {}:{} resolved to {addrs:?}", self.address, self.port);
+        Ok(addrs)
+    }
+
+    async fn connect_session_inner(&self) -> io::Result<Session> {
+        let addrs = self.candidates().await?;
         // Try each resolved address in turn (e.g. an AAAA without a route must not block the A record).
         // An overall budget keeps a server with many dead addresses from holding the session
         // lock for 10 s per address; the first attempt always runs.
@@ -536,6 +557,19 @@ mod tests {
         buf.extend(std::iter::repeat_n(0u8, MAX_PAD_LEN as usize));
         let (used, status, msg) = parse_response(&buf).unwrap().unwrap();
         assert_eq!((used, status, msg.len()), (buf.len(), 0, MAX_MSG_LEN as usize));
+    }
+
+    #[tokio::test]
+    async fn fixed_addresses_skip_resolution() {
+        // A name that can never resolve: any DNS lookup would fail the test.
+        let profile = veil_config::parse_link("hysteria2://secret@vpn.invalid:443/?sni=vpn.invalid").unwrap();
+        let fixed: Vec<SocketAddr> =
+            ["[2001:db8::1]:443", "192.0.2.1:443", "198.51.100.7:443"].iter().map(|a| a.parse().unwrap()).collect();
+        let client = HysteriaClient::new(&profile.server).unwrap().with_fixed(fixed);
+        // Given order, IPv4 before IPv6.
+        let expected: Vec<SocketAddr> =
+            ["192.0.2.1:443", "198.51.100.7:443", "[2001:db8::1]:443"].iter().map(|a| a.parse().unwrap()).collect();
+        assert_eq!(client.candidates().await.unwrap(), expected);
     }
 
     #[test]

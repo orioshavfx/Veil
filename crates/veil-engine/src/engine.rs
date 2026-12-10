@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,9 +10,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirec
 use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
 use veil_config::{RouteAction, RoutingConfig, ServerConfig};
-use veil_proto::{Address, ProxyOutbound};
+use veil_proto::{Address, BoxStream, ProxyOutbound};
 
 use crate::inbound::mixed;
+use crate::liveness::{Health, Liveness};
 use crate::router::Router;
 use crate::rules::Rules;
 use crate::tun::{Tun, TunOptions};
@@ -28,6 +29,9 @@ pub struct EngineConfig {
     pub geo_dir: PathBuf,
     /// Capture all system traffic (needs root).
     pub tun: Option<TunOptions>,
+    /// Addresses to dial the server at, instead of resolving its name (see
+    /// [`Engine::set_server_endpoints`]).
+    pub endpoints: Option<Vec<IpAddr>>,
 }
 
 #[derive(Debug, Default)]
@@ -40,6 +44,7 @@ pub struct Stats {
 pub(crate) struct Shared {
     pub router: Router,
     pub stats: Arc<Stats>,
+    pub liveness: Arc<Liveness>,
 }
 
 impl Shared {
@@ -77,11 +82,12 @@ impl Shared {
                     })?;
                     tracing::info!("{dst}: direct failed ({why}), retrying via VPN");
                     via_vpn = true;
-                    proxy.connect_tcp(&dst).await.inspect_err(|e| tracing::warn!("{dst} via proxy: {e}"))?
+                    self.connect_vpn(proxy.as_ref(), &dst).await.inspect_err(|e| tracing::warn!("{dst} via proxy: {e}"))?
                 }
             }
         } else {
-            outbound.connect_tcp(&dst).await.inspect_err(|e| {
+            let opened = if via_vpn { self.connect_vpn(outbound.as_ref(), &dst).await } else { outbound.connect_tcp(&dst).await };
+            opened.inspect_err(|e| {
                 tracing::warn!("{dst} via {}: {e}", outbound.name());
             })?
         };
@@ -117,7 +123,7 @@ impl Shared {
         self.stats.active.fetch_add(1, Ordering::Relaxed);
         // Bytes are counted as they move, so the speed readout updates continuously
         // instead of once when a connection closes.
-        let mut counted = Counted { inner: remote, stats: &self.stats };
+        let mut counted = Counted { inner: remote, stats: &self.stats, liveness: &self.liveness, vpn: via_vpn };
         let result = if via_vpn {
             // Connections through the VPN end when it goes on standby.
             // Biased, standby first: a standby that came on while the header went out is
@@ -136,12 +142,26 @@ impl Shared {
         self.stats.active.fetch_sub(1, Ordering::Relaxed);
         result
     }
+
+    /// Opens a connection through the VPN outbound and feeds the liveness signal: an attempt,
+    /// and a failure if it does not open. A refusal by standby is not the server's fault.
+    async fn connect_vpn(&self, outbound: &dyn veil_proto::Outbound, dst: &Address) -> std::io::Result<BoxStream> {
+        self.liveness.attempt();
+        let opened = outbound.connect_tcp(dst).await;
+        if opened.is_err() && !self.router.is_standby() {
+            self.liveness.failure();
+        }
+        opened
+    }
 }
 
 /// Counts bytes passing through a stream: writes are upload, reads are download.
+/// On a VPN flow, bytes coming back also show that the server answers.
 struct Counted<'a, R> {
     inner: R,
     stats: &'a Stats,
+    liveness: &'a Liveness,
+    vpn: bool,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for Counted<'_, R> {
@@ -155,6 +175,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for Counted<'_, R> {
         if let std::task::Poll::Ready(Ok(())) = &poll {
             let n = buf.filled().len() - before;
             self.stats.download.fetch_add(n as u64, Ordering::Relaxed);
+            if self.vpn && n > 0 {
+                self.liveness.rx();
+            }
         }
         poll
     }
@@ -223,8 +246,11 @@ impl Engine {
     /// Starts the engine, optionally already in standby so no VPN traffic or warm-up
     /// leaves the machine before the caller turns standby off.
     pub async fn start_with_standby(config: EngineConfig, standby: bool) -> Result<Self> {
-        let outbound: Arc<dyn veil_proto::Outbound> =
-            Arc::new(ProxyOutbound::new(config.server.clone()).context("invalid server config")?);
+        let proxy = match &config.endpoints {
+            Some(ips) => ProxyOutbound::with_endpoints(config.server.clone(), ips.clone()),
+            None => ProxyOutbound::new(config.server.clone()),
+        };
+        let outbound: Arc<dyn veil_proto::Outbound> = Arc::new(proxy.context("invalid server config")?);
         let rules = Rules::compile(&config.routing, &config.geo_dir).context("invalid routing rules")?;
         let listener = TcpListener::bind(config.listen)
             .await
@@ -235,7 +261,7 @@ impl Engine {
         if standby {
             router.set_standby(true);
         }
-        let shared = Arc::new(Shared { router, stats: stats.clone() });
+        let shared = Arc::new(Shared { router, stats: stats.clone(), liveness: Arc::new(Liveness::default()) });
         tracing::info!("mixed inbound listening on {local_addr}");
 
         let shared_for_tun = shared.clone();
@@ -283,12 +309,26 @@ impl Engine {
 
     /// Switches to another server without dropping the listener or TUN.
     pub async fn set_server(&self, server: ServerConfig) -> Result<()> {
-        let outbound: Arc<dyn veil_proto::Outbound> =
-            Arc::new(ProxyOutbound::new(server.clone()).context("invalid server config")?);
+        self.switch_server(server, None).await
+    }
+
+    /// Like [`Engine::set_server`], but the server is dialled at `ips` (on its port) instead of
+    /// resolving its name again. The name is still used for TLS and the Hysteria 2 server name.
+    pub async fn set_server_endpoints(&self, server: ServerConfig, ips: Vec<IpAddr>) -> Result<()> {
+        self.switch_server(server, Some(ips)).await
+    }
+
+    async fn switch_server(&self, server: ServerConfig, endpoints: Option<Vec<IpAddr>>) -> Result<()> {
+        let proxy = match endpoints {
+            Some(ips) => ProxyOutbound::with_endpoints(server.clone(), ips),
+            None => ProxyOutbound::new(server.clone()),
+        };
+        let outbound: Arc<dyn veil_proto::Outbound> = Arc::new(proxy.context("invalid server config")?);
         if let Some(tun) = &self.tun {
             tun.server_changed(&server).await;
         }
         self.shared.router.set_proxy(outbound.clone());
+        self.shared.liveness.reset();
         // On standby nothing goes to the server, not even the warm-up: that waits for "off".
         if !self.is_standby() {
             self.spawn_warm_up(outbound);
@@ -340,6 +380,12 @@ impl Engine {
         &self.stats
     }
 
+    /// Whether the VPN still answers: see [`Health`]. Only meaningful while connections go
+    /// through the VPN.
+    pub fn health(&self) -> Health {
+        self.shared.liveness.verdict()
+    }
+
     pub async fn stop(mut self) {
         if let Some(tun) = self.tun.take() {
             tun.stop().await;
@@ -380,7 +426,8 @@ mod tests {
     async fn counted_counts_upload_and_download() {
         let stats = Stats::default();
         let (near, mut far) = tokio::io::duplex(64);
-        let mut counted = Counted { inner: near, stats: &stats };
+        let liveness = Liveness::default();
+        let mut counted = Counted { inner: near, stats: &stats, liveness: &liveness, vpn: false };
 
         counted.write_all(b"hello").await.unwrap();
         let mut got = [0u8; 5];
@@ -401,7 +448,8 @@ mod tests {
     async fn counted_handles_partial_writes() {
         let stats = Stats::default();
         let (near, mut far) = tokio::io::duplex(4);
-        let mut counted = Counted { inner: near, stats: &stats };
+        let liveness = Liveness::default();
+        let mut counted = Counted { inner: near, stats: &stats, liveness: &liveness, vpn: false };
         let reader = tokio::spawn(async move {
             let mut got = vec![0u8; 100];
             far.read_exact(&mut got).await.unwrap();
@@ -416,11 +464,12 @@ mod tests {
     #[tokio::test]
     async fn counted_relays_both_ways() {
         let stats = Stats::default();
+        let liveness = Liveness::default();
         let (mut client, inbound) = tokio::io::duplex(1024);
         let (remote, mut server) = tokio::io::duplex(1024);
         let mut inbound = inbound;
         let relay = async {
-            let mut counted = Counted { inner: remote, stats: &stats };
+            let mut counted = Counted { inner: remote, stats: &stats, liveness: &liveness, vpn: false };
             copy_bidirectional(&mut inbound, &mut counted).await.unwrap();
         };
         let peers = async {
@@ -436,5 +485,18 @@ mod tests {
         tokio::join!(relay, peers);
         assert_eq!(stats.upload.load(Ordering::Relaxed), 4);
         assert_eq!(stats.download.load(Ordering::Relaxed), 6);
+    }
+
+    #[tokio::test]
+    async fn vpn_reads_show_the_server_answers() {
+        let stats = Stats::default();
+        let liveness = Liveness::default();
+        let (near, mut far) = tokio::io::duplex(64);
+        let mut counted = Counted { inner: near, stats: &stats, liveness: &liveness, vpn: true };
+        assert_eq!(liveness.verdict().silent_ms, None);
+        far.write_all(b"x").await.unwrap();
+        let mut got = [0u8; 1];
+        counted.read_exact(&mut got).await.unwrap();
+        assert!(liveness.verdict().silent_ms.is_some());
     }
 }

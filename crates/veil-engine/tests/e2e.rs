@@ -138,6 +138,7 @@ async fn start(server_addr: SocketAddr, protocol: Protocol) -> Engine {
         routing: veil_config::RoutingConfig::proxy_all(),
         geo_dir: std::env::temp_dir(),
         tun: None,
+        endpoints: None,
     })
     .await
     .unwrap()
@@ -240,6 +241,7 @@ async fn per_app_rules() {
             routing: RoutingConfig { rules, final_action: RouteAction::Proxy },
             geo_dir: std::env::temp_dir(),
             tun: None,
+            endpoints: None,
         })
     };
 
@@ -302,6 +304,7 @@ async fn implicit_direct_falls_back_to_proxy() {
             routing: RoutingConfig { rules, final_action: RouteAction::Direct },
             geo_dir: std::env::temp_dir(),
             tun: None,
+            endpoints: None,
         })
     };
     // A closed local port refuses direct connections, like a censored site. It
@@ -422,6 +425,7 @@ async fn standby_blocks_vpn_traffic_only() {
             routing: RoutingConfig { rules, final_action },
             geo_dir: std::env::temp_dir(),
             tun: None,
+            endpoints: None,
         })
     };
     let hits = || (server_hits.load(Ordering::SeqCst), origin_hits.load(Ordering::SeqCst));
@@ -602,6 +606,7 @@ async fn server_down_never_goes_direct() {
         routing: RoutingConfig { rules, final_action: RouteAction::Direct },
         geo_dir: std::env::temp_dir(),
         tun: None,
+        endpoints: None,
     })
     .await
     .unwrap();
