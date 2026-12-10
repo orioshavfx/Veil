@@ -105,6 +105,10 @@ pub struct UiState {
     block_after_reboot: bool,
     /// macOS: updates download through the helper from GitHub, not through the VPN.
     updates_direct: bool,
+    /// macOS: the Dock icon is hidden (Veil lives in the menu bar).
+    hide_dock_icon: bool,
+    /// Whether the Dock icon option exists on this platform (macOS only).
+    dock_icon_available: bool,
     /// Connected, but the server does not answer: the tunnel is stalled (TUN only).
     stalled: bool,
     /// A note that is not an error, e.g. the server is reached at its last known address.
@@ -283,6 +287,8 @@ impl Core {
             keep_block_on_quit: self.state.settings.keep_block_on_quit,
             block_after_reboot: self.state.settings.block_after_reboot,
             updates_direct: self.state.settings.updates_direct,
+            hide_dock_icon: self.state.settings.hide_dock_icon,
+            dock_icon_available: DOCK_ICON_AVAILABLE,
             error: self.last_error.clone(),
             port: self.state.settings.mixed_port,
             platform: std::env::consts::OS,
@@ -698,6 +704,21 @@ impl Core {
     /// Settings → Kill switch: keep the block when Veil quits (see `quit`).
     pub fn set_keep_block_on_quit(&mut self, on: bool) -> Result<()> {
         self.state.settings.keep_block_on_quit = on;
+        self.save()
+    }
+
+    /// Whether the Dock icon is hidden. Read at startup and by the settings screen.
+    pub fn hide_dock_icon(&self) -> bool {
+        self.state.settings.hide_dock_icon
+    }
+
+    /// Settings → General: hide the Dock icon (macOS). The caller applies the change to the app
+    /// (`main.rs` `apply_dock_icon`); this only stores it.
+    pub fn set_hide_dock_icon(&mut self, on: bool) -> Result<()> {
+        if !DOCK_ICON_AVAILABLE {
+            bail!("Hiding the Dock icon is available on macOS only.");
+        }
+        self.state.settings.hide_dock_icon = on;
         self.save()
     }
 
@@ -1497,6 +1518,9 @@ impl Drop for ConnectingFlag {
 }
 
 pub const TUN_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));
+
+/// Hiding the Dock icon (activation policy "accessory") exists on macOS only.
+pub const DOCK_ICON_AVAILABLE: bool = cfg!(target_os = "macos");
 
 /// Standby (kill switch) needs the TUN in the privileged helper: macOS and Linux.
 pub const STANDBY_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux"));

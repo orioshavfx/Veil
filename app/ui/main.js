@@ -222,6 +222,9 @@ function render() {
   $('launch-locked').hidden = !s.block_after_reboot;
   $('launch-at-login-row').hidden = !s.autostart_available;
   $('auto-connect').checked = Boolean(s.auto_connect);
+  $('hide-dock-row').hidden = !s.dock_icon_available;
+  $('hide-dock-desc').hidden = !s.dock_icon_available;
+  $('hide-dock-icon').checked = Boolean(s.hide_dock_icon);
   if ($('routing').children.length !== s.presets.length) {
     $('routing').replaceChildren(...s.presets.map(([name, label]) => {
       const b = el('button', null, label);
@@ -759,6 +762,11 @@ $('check-updates').onchange = (e) => {
 $('keep-block-on-quit').onchange = (e) => {
   const enabled = e.target.checked;
   call('set_keep_block_on_quit', { enabled }).catch(() => { e.target.checked = !enabled; });
+};
+
+$('hide-dock-icon').onchange = (e) => {
+  const enabled = e.target.checked;
+  call('set_hide_dock_icon', { enabled }).catch(() => { e.target.checked = !enabled; });
 };
 
 // The helper arms or disarms the boot block (it may ask for the administrator password first).

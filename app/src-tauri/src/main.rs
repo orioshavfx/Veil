@@ -159,6 +159,27 @@ async fn set_keep_block_on_quit(core: CoreState<'_>, enabled: bool) -> Result<()
     core.lock().await.set_keep_block_on_quit(enabled).map_err(msg)
 }
 
+/// Settings → General: hide the Dock icon (macOS). Stored first, then applied to the running app.
+#[tauri::command]
+async fn set_hide_dock_icon(app: AppHandle, core: CoreState<'_>, enabled: bool) -> Result<(), String> {
+    core.lock().await.set_hide_dock_icon(enabled).map_err(msg)?;
+    apply_dock_icon(&app, enabled);
+    Ok(())
+}
+
+/// Accessory: no Dock icon and no Cmd-Tab entry, the app lives in the menu bar.
+/// Regular: the normal app. Only macOS has this; elsewhere it does nothing.
+#[cfg(target_os = "macos")]
+fn apply_dock_icon(app: &AppHandle, hide: bool) {
+    let policy = if hide { tauri::ActivationPolicy::Accessory } else { tauri::ActivationPolicy::Regular };
+    if let Err(e) = app.set_activation_policy(policy) {
+        tracing::warn!("dock icon: {e}");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_dock_icon(_app: &AppHandle, _hide: bool) {}
+
 /// Settings → Kill switch: the boot block (the helper arms or disarms it; it may ask for the
 /// administrator password the first time).
 #[tauri::command]
@@ -725,9 +746,13 @@ fn main() {
             set_keep_block_on_quit,
             set_block_after_reboot,
             set_updates_direct,
+            set_hide_dock_icon,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+            // Applied at startup, before the tray and the window are set up (macOS).
+            let hide_dock = app.state::<Mutex<Core>>().blocking_lock().hide_dock_icon();
+            apply_dock_icon(&handle, hide_dock);
             TrayIconBuilder::with_id(TRAY_ID)
                 .icon(tray_icon(false))
                 .icon_as_template(cfg!(target_os = "macos"))

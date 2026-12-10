@@ -57,6 +57,10 @@ pub struct Settings {
     /// Off by default.
     #[serde(default)]
     pub updates_direct: bool,
+    /// macOS: hide the Dock icon and the Cmd-Tab entry. Veil stays in the menu bar; the window
+    /// opens from the tray. Off by default. Applied at startup and when the setting changes.
+    #[serde(default)]
+    pub hide_dock_icon: bool,
 }
 
 fn default_true() -> bool {
@@ -82,6 +86,7 @@ impl Default for Settings {
             keep_block_on_quit: false,
             block_after_reboot: false,
             updates_direct: false,
+            hide_dock_icon: false,
         }
     }
 }
