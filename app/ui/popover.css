@@ -68,6 +68,15 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .dot.mid { background: var(--mid); }
 .dot.bad { background: var(--bad); }
 
+.panel.stalled .status { color: var(--mid); }
+.notice { flex: none; max-width: 100%; margin: 4px 0 0; color: var(--mid); font-size: 11px; text-align: center; }
+.notice[hidden] { display: none; }
+.reconnect {
+  flex: none; margin-top: 6px; padding: 3px 12px; border: 1px solid var(--line); border-radius: 999px;
+  background: none; color: var(--text); font-size: 12px;
+}
+.reconnect[hidden] { display: none; }
+
 .error {
   flex: none; width: 100%; margin: 6px 0 0; padding: 4px 8px; border-radius: 8px;
   background: var(--card); color: var(--bad); font-size: 11px;

@@ -175,8 +175,14 @@ function render() {
   hero.classList.toggle('on', s.connected);
   hero.classList.toggle('standby', !s.connected && s.standby);
   hero.classList.toggle('busy', Boolean(busyLabel));
+  // A stalled tunnel is still connected: the server does not answer (Reconnect dials it again).
+  hero.classList.toggle('stalled', Boolean(s.stalled));
   $('status').textContent = busyLabel
-    || (s.connected ? 'Connected' : s.standby ? 'Standby — VPN traffic blocked' : 'Disconnected');
+    || (s.connected ? (s.stalled ? 'Connected — server not responding' : 'Connected')
+      : s.standby ? 'Standby — VPN traffic blocked' : 'Disconnected');
+  $('reconnect').hidden = !s.stalled || Boolean(busyLabel);
+  $('notice').hidden = !s.notice;
+  $('notice').textContent = s.notice || '';
   $('status').title = !s.connected && s.standby
     ? 'Sites and apps that use the VPN are blocked until you connect again. Quit Veil to restore normal internet.'
     : '';
@@ -326,6 +332,9 @@ $('power').onclick = () => {
   const on = state.connected;
   action(on ? 'Disconnecting…' : 'Connecting…', () => call(on ? 'disconnect' : 'connect'));
 };
+
+// The server does not answer: connect again through the running tunnel (the backend reconnects).
+$('reconnect').onclick = () => action('Reconnecting…', () => call('connect'));
 
 $('add').onsubmit = (e) => {
   e.preventDefault();
