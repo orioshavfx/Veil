@@ -4,8 +4,8 @@ use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::path::{Path, PathBuf};
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -18,7 +18,9 @@ use veil_config::ServerConfig;
 use veil_engine::tun::TunOptions;
 use veil_engine::{Engine, EngineConfig};
 use veil_helper::github;
-use veil_helper::killswitch::{self, BootPlan, Engaged, PersistFile, Persisted, Phase, StateAction};
+use veil_helper::killswitch::{
+    self, BootPlan, Engaged, PersistFile, Persisted, Phase, StateAction,
+};
 use veil_helper::{Request, Response, SOCKET_PATH, Status, VERSION};
 
 /// The helper's state. The kill switch part follows the lifecycle in killswitch.rs.
@@ -69,14 +71,22 @@ struct Resolved {
 /// killswitch.json are used for the same port. A literal address always resolves to itself.
 async fn endpoints_for(shared: &Shared, server: &ServerConfig) -> Result<Resolved> {
     let (host, port) = (server.address.clone(), server.port);
-    let in_boot = shared.lock().await.block.as_ref().is_some_and(|b| b.phase == Phase::Boot);
+    let in_boot = shared
+        .lock()
+        .await
+        .block
+        .as_ref()
+        .is_some_and(|b| b.phase == Phase::Boot);
     if in_boot
         && host.parse::<IpAddr>().is_err()
         && let Persisted::Armed(file) = killswitch::read_persist()
         && file.port == port
     {
         tracing::info!("boot block: using the saved addresses of {host}");
-        return Ok(Resolved { list: file.endpoints(), fresh: false });
+        return Ok(Resolved {
+            list: file.endpoints(),
+            fresh: false,
+        });
     }
     let fresh = match veil_engine::tun::resolve_server(&host, port).await {
         Ok(ips) => killswitch::usable_endpoints(&ips, port).map_err(|e| format!("{host}: {e}")),
@@ -85,13 +95,20 @@ async fn endpoints_for(shared: &Shared, server: &ServerConfig) -> Result<Resolve
     let mut s = shared.lock().await;
     match fresh {
         Ok(list) => {
-            s.server_cache = Some(ServerCache { host, port, endpoints: list.clone() });
+            s.server_cache = Some(ServerCache {
+                host,
+                port,
+                endpoints: list.clone(),
+            });
             Ok(Resolved { list, fresh: true })
         }
         Err(e) => match &s.server_cache {
             Some(c) if c.host == host && c.port == port => {
                 tracing::warn!("{e}; using the last address of {host}");
-                Ok(Resolved { list: c.endpoints.clone(), fresh: false })
+                Ok(Resolved {
+                    list: c.endpoints.clone(),
+                    fresh: false,
+                })
             }
             _ => bail!("{e}"),
         },
@@ -100,7 +117,10 @@ async fn endpoints_for(shared: &Shared, server: &ServerConfig) -> Result<Resolve
 
 /// The physical gateway if the default route is not the TUN's right now, otherwise the last one seen.
 async fn gateway_now(shared: &Shared) -> Option<Ipv4Addr> {
-    let found = tokio::task::spawn_blocking(killswitch::current_gateway).await.ok().flatten();
+    let found = tokio::task::spawn_blocking(killswitch::current_gateway)
+        .await
+        .ok()
+        .flatten();
     let mut s = shared.lock().await;
     if found.is_some() {
         s.gateway = found;
@@ -110,7 +130,12 @@ async fn gateway_now(shared: &Shared) -> Option<Ipv4Addr> {
 
 /// The Held rules for the servers and gateway of `block`, with the GitHub addresses in force.
 fn held_from(s: &State, block: &Engaged) -> Engaged {
-    Engaged::new(Phase::Held, block.servers.clone(), block.gateway, s.github_ips.clone())
+    Engaged::new(
+        Phase::Held,
+        block.servers.clone(),
+        block.gateway,
+        s.github_ips.clone(),
+    )
 }
 
 /// Puts the kill switch rules in place and records them as the block. Replacement only: pf
@@ -119,10 +144,13 @@ fn held_from(s: &State, block: &Engaged) -> Engaged {
 /// The caller holds the state lock. On error the recorded block changes only if the anchor
 /// already holds the new rules.
 async fn engage(s: &mut State, next: Engaged) -> Result<()> {
-    let action: StateAction =
-        killswitch::state_action(s.block.as_ref().map(Engaged::allowed).as_ref(), &next.allowed());
+    let action: StateAction = killswitch::state_action(
+        s.block.as_ref().map(Engaged::allowed).as_ref(),
+        &next.allowed(),
+    );
     let token = s.pf_token.clone();
-    let applied = tokio::task::spawn_blocking(move || killswitch::apply(token, next, &action)).await?;
+    let applied =
+        tokio::task::spawn_blocking(move || killswitch::apply(token, next, &action)).await?;
     s.pf_token = applied.token;
     if let Some(rules) = applied.rules {
         s.block = Some(rules);
@@ -154,25 +182,35 @@ async fn watchdog(shared: Shared) {
     loop {
         tick.tick().await;
         let mut s = shared.lock().await;
-        let Some(block) = s.block.clone() else { continue };
-        let checked = block.clone();
-        let problems = match tokio::task::spawn_blocking(move || killswitch::problems(&checked)).await {
-            Ok(Ok(p)) => p,
-            Ok(Err(e)) => {
-                tracing::warn!("kill switch: cannot read pf: {e:#}");
-                continue;
-            }
-            Err(e) => {
-                tracing::error!("kill switch: watchdog check failed: {e:#}");
-                continue;
-            }
+        let Some(block) = s.block.clone() else {
+            continue;
         };
+        let checked = block.clone();
+        let problems =
+            match tokio::task::spawn_blocking(move || killswitch::problems(&checked)).await {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => {
+                    tracing::warn!("kill switch: cannot read pf: {e:#}");
+                    continue;
+                }
+                Err(e) => {
+                    tracing::error!("kill switch: watchdog check failed: {e:#}");
+                    continue;
+                }
+            };
         if problems.is_empty() {
             continue;
         }
         // A disabled pf dropped our reference with it: enable again with a new one (token None).
-        let token = if problems.contains(&"pf disabled") { None } else { s.pf_token.clone() };
-        let applied = tokio::task::spawn_blocking(move || killswitch::apply(token, block, &StateAction::Keep)).await;
+        let token = if problems.contains(&"pf disabled") {
+            None
+        } else {
+            s.pf_token.clone()
+        };
+        let applied = tokio::task::spawn_blocking(move || {
+            killswitch::apply(token, block, &StateAction::Keep)
+        })
+        .await;
         match applied {
             Ok(a) => {
                 s.pf_token = a.token;
@@ -180,7 +218,11 @@ async fn watchdog(shared: Shared) {
                     s.block = Some(rules);
                 }
                 s.pf_repairs += 1;
-                tracing::warn!("kill switch: pf repaired ({}), repair {}", problems.join("; "), s.pf_repairs);
+                tracing::warn!(
+                    "kill switch: pf repaired ({}), repair {}",
+                    problems.join("; "),
+                    s.pf_repairs
+                );
                 if let Some(e) = a.error {
                     tracing::error!("kill switch: repair failed, retrying: {e:#}");
                 }
@@ -202,7 +244,10 @@ async fn stop(state: &mut State) {
 }
 
 fn process_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+    unsafe {
+        libc::kill(pid as i32, 0) == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
 }
 
 /// Root-only DNS backup written by the helper itself; never taken from the client.
@@ -217,7 +262,8 @@ fn home_dir_of(uid: u32) -> Option<PathBuf> {
     let mut buf = vec![0u8; 16384];
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut res: *mut libc::passwd = std::ptr::null_mut();
-    let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
+    let rc =
+        unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
     if rc != 0 || res.is_null() || pwd.pw_dir.is_null() {
         return None;
     }
@@ -232,7 +278,12 @@ fn cstring(name: &OsStr) -> std::io::Result<CString> {
 }
 
 /// `openat(2)` returning an owned `File` (also used for directories); retries on EINTR.
-fn openat_fd(dir: RawFd, name: &OsStr, flags: libc::c_int, mode: libc::mode_t) -> std::io::Result<File> {
+fn openat_fd(
+    dir: RawFd,
+    name: &OsStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> std::io::Result<File> {
     let c = cstring(name)?;
     loop {
         let fd = unsafe { libc::openat(dir, c.as_ptr(), flags, libc::c_uint::from(mode)) };
@@ -246,7 +297,8 @@ fn openat_fd(dir: RawFd, name: &OsStr, flags: libc::c_int, mode: libc::mode_t) -
     }
 }
 
-const DIR_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+const DIR_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 /// Walk an absolute, normalized path from "/" one component at a time with
 /// `openat(O_DIRECTORY|O_NOFOLLOW)`. Any symlink on the way (including the last
@@ -257,14 +309,23 @@ fn open_dir_nofollow(path: &Path) -> Result<File> {
     if !path.is_absolute() {
         bail!("{} is not an absolute path", path.display());
     }
-    let mut cur = openat_fd(libc::AT_FDCWD, OsStr::new("/"), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0)
-        .context("cannot open /")?;
+    let mut cur = openat_fd(
+        libc::AT_FDCWD,
+        OsStr::new("/"),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        0,
+    )
+    .context("cannot open /")?;
     for comp in path.components() {
         match comp {
             Component::RootDir => {}
             Component::Normal(name) => {
                 cur = openat_fd(cur.as_raw_fd(), name, DIR_FLAGS, 0).with_context(|| {
-                    format!("cannot open {} (symlink or not a directory at {:?})", path.display(), name)
+                    format!(
+                        "cannot open {} (symlink or not a directory at {:?})",
+                        path.display(),
+                        name
+                    )
                 })?;
             }
             _ => bail!("{} is not a normalized path", path.display()),
@@ -277,7 +338,9 @@ fn open_dir_nofollow(path: &Path) -> Result<File> {
 /// canonical directory owned by that client inside its home directory.
 fn check_geo_dir(dir: &Path, uid: u32) -> Result<PathBuf> {
     use std::os::unix::fs::MetadataExt;
-    let canon = dir.canonicalize().with_context(|| format!("invalid geo dir {}", dir.display()))?;
+    let canon = dir
+        .canonicalize()
+        .with_context(|| format!("invalid geo dir {}", dir.display()))?;
     if uid == 0 {
         return Ok(canon);
     }
@@ -286,7 +349,10 @@ fn check_geo_dir(dir: &Path, uid: u32) -> Result<PathBuf> {
         .context("cannot resolve client home directory")?;
     // A home of "/" (service accounts) would make the prefix check below accept any path.
     if home.parent().is_none() || !canon.starts_with(&home) {
-        bail!("geo dir {} is outside the client's home directory", canon.display());
+        bail!(
+            "geo dir {} is outside the client's home directory",
+            canon.display()
+        );
     }
     // Re-walk the canonical path without following links and fstat the descriptor.
     let fd = open_dir_nofollow(&canon)?;
@@ -401,7 +467,13 @@ fn renameat_in(dir: &File, from: &OsStr, to: &OsStr) -> std::io::Result<()> {
 /// The data goes to an O_EXCL temp file created in the destination directory fd, fsynced
 /// and renamed with renameat over the old one. A missing source removes any previously
 /// staged copy.
-fn copy_geo_file_canonical(src_dir: &Path, dst_dir: &Path, name: &str, client_uid: u32, max_size: u64) -> Result<()> {
+fn copy_geo_file_canonical(
+    src_dir: &Path,
+    dst_dir: &Path,
+    name: &str,
+    client_uid: u32,
+    max_size: u64,
+) -> Result<()> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -410,7 +482,12 @@ fn copy_geo_file_canonical(src_dir: &Path, dst_dir: &Path, name: &str, client_ui
     let dst_fd = open_dir_nofollow(dst_dir).context("cannot open geo staging directory")?;
     let src = src_dir.join(name);
     let dst = dst_dir.join(name);
-    let input = match openat_fd(src_fd.as_raw_fd(), OsStr::new(name), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC, 0) {
+    let input = match openat_fd(
+        src_fd.as_raw_fd(),
+        OsStr::new(name),
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        0,
+    ) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             unlinkat_if_exists(&dst_fd, OsStr::new(name))
@@ -427,7 +504,11 @@ fn copy_geo_file_canonical(src_dir: &Path, dst_dir: &Path, name: &str, client_ui
         bail!("{} is not owned by the client", src.display());
     }
     if meta.len() > max_size {
-        bail!("{} is too large ({} bytes, limit {max_size})", src.display(), meta.len());
+        bail!(
+            "{} is too large ({} bytes, limit {max_size})",
+            src.display(),
+            meta.len()
+        );
     }
 
     let tmp_name = std::ffi::OsString::from(format!(
@@ -452,7 +533,9 @@ fn copy_geo_file_canonical(src_dir: &Path, dst_dir: &Path, name: &str, client_ui
         Ok(())
     })();
     drop(out);
-    if let Err(e) = written.and_then(|()| renameat_in(&dst_fd, &tmp_name, OsStr::new(name)).map_err(Into::into)) {
+    if let Err(e) =
+        written.and_then(|()| renameat_in(&dst_fd, &tmp_name, OsStr::new(name)).map_err(Into::into))
+    {
         let _ = unlinkat_if_exists(&dst_fd, &tmp_name);
         return Err(e);
     }
@@ -461,9 +544,19 @@ fn copy_geo_file_canonical(src_dir: &Path, dst_dir: &Path, name: &str, client_ui
 
 /// Canonicalize both directories once, then do all work relative to descriptors
 /// obtained by a no-symlink walk of the canonical paths.
-fn copy_geo_file(src_dir: &Path, dst_dir: &Path, name: &str, client_uid: u32, max_size: u64) -> Result<()> {
-    let src = src_dir.canonicalize().with_context(|| format!("invalid geo source {}", src_dir.display()))?;
-    let dst = dst_dir.canonicalize().with_context(|| format!("invalid geo staging dir {}", dst_dir.display()))?;
+fn copy_geo_file(
+    src_dir: &Path,
+    dst_dir: &Path,
+    name: &str,
+    client_uid: u32,
+    max_size: u64,
+) -> Result<()> {
+    let src = src_dir
+        .canonicalize()
+        .with_context(|| format!("invalid geo source {}", src_dir.display()))?;
+    let dst = dst_dir
+        .canonicalize()
+        .with_context(|| format!("invalid geo staging dir {}", dst_dir.display()))?;
     copy_geo_file_canonical(&src, &dst, name, client_uid, max_size)
 }
 
@@ -525,8 +618,13 @@ async fn prepare_update_dir() -> Result<PathBuf> {
 
 /// The addresses of a GitHub host from the helper's own resolver: usable only, IPv4 first.
 async fn resolve_github_host(host: &str) -> Result<Vec<IpAddr>> {
-    let found = veil_engine::tun::resolve_server(host, 443).await.with_context(|| format!("resolve {host}"))?;
-    let mut ips: Vec<IpAddr> = found.into_iter().filter(|ip| killswitch::is_usable(*ip)).collect();
+    let found = veil_engine::tun::resolve_server(host, 443)
+        .await
+        .with_context(|| format!("resolve {host}"))?;
+    let mut ips: Vec<IpAddr> = found
+        .into_iter()
+        .filter(|ip| killswitch::is_usable(*ip))
+        .collect();
     ips.sort_by_key(|ip| ip.is_ipv6());
     ips.dedup();
     if ips.is_empty() {
@@ -539,7 +637,9 @@ async fn resolve_github_host(host: &str) -> Result<Vec<IpAddr>> {
 /// root, and Boot has no DNS, so only Held needs a change.
 async fn allow_github_ips(shared: &Shared, ips: &[IpAddr]) -> Result<()> {
     let mut s = shared.lock().await;
-    let Some(block) = s.block.clone() else { return Ok(()) };
+    let Some(block) = s.block.clone() else {
+        return Ok(());
+    };
     if block.phase != Phase::Held || ips.iter().all(|ip| s.github_ips.contains(ip)) {
         return Ok(());
     }
@@ -557,10 +657,14 @@ async fn allow_github_ips(shared: &Shared, ips: &[IpAddr]) -> Result<()> {
 /// not check the content; the app verifies the signature.
 async fn fetch_github(shared: &Shared, url: &str, name: &str) -> Response {
     if !shared.lock().await.github_on {
-        return Response::Error { message: "GitHub direct updates are off".into() };
+        return Response::Error {
+            message: "GitHub direct updates are off".into(),
+        };
     }
     if !github::valid_name(name) {
-        return Response::Error { message: "the file name is not allowed".into() };
+        return Response::Error {
+            message: "the file name is not allowed".into(),
+        };
     }
     let mut target = match github::parse_url(url) {
         Ok(t) => t,
@@ -568,56 +672,90 @@ async fn fetch_github(shared: &Shared, url: &str, name: &str) -> Response {
     };
     let dir = match prepare_update_dir().await {
         Ok(d) => d,
-        Err(e) => return Response::Error { message: format!("{e:#}") },
+        Err(e) => {
+            return Response::Error {
+                message: format!("{e:#}"),
+            };
+        }
     };
     let part = dir.join(format!(".{name}.part"));
     let file = dir.join(name);
     for _ in 0..=github::MAX_REDIRECTS {
         let ips = match resolve_github_host(&target.host).await {
             Ok(ips) => ips,
-            Err(e) => return Response::Error { message: format!("{e:#}") },
+            Err(e) => {
+                return Response::Error {
+                    message: format!("{e:#}"),
+                };
+            }
         };
         if let Err(e) = allow_github_ips(shared, &ips).await {
-            return Response::Error { message: format!("kill switch: {e:#}") };
+            return Response::Error {
+                message: format!("kill switch: {e:#}"),
+            };
         }
-        match veil_engine::download::get_to_file(&target.host, ips[0], &target.path, &part, github::MAX_BYTES).await {
-            Ok(veil_engine::download::Hop::Redirect(location)) => match github::parse_url(&location) {
-                Ok(next) => target = next,
-                Err(message) => {
-                    let _ = std::fs::remove_file(&part);
-                    return Response::Error { message };
+        match veil_engine::download::get_to_file(
+            &target.host,
+            ips[0],
+            &target.path,
+            &part,
+            github::MAX_BYTES,
+        )
+        .await
+        {
+            Ok(veil_engine::download::Hop::Redirect(location)) => {
+                match github::parse_url(&location) {
+                    Ok(next) => target = next,
+                    Err(message) => {
+                        let _ = std::fs::remove_file(&part);
+                        return Response::Error { message };
+                    }
                 }
-            },
+            }
             Ok(veil_engine::download::Hop::Body(bytes)) => {
                 if let Err(message) = github::check_size(bytes) {
                     let _ = std::fs::remove_file(&part);
                     return Response::Error { message };
                 }
-                return match std::fs::set_permissions(&part, std::fs::Permissions::from_mode(killswitch::UPDATE_FILE_MODE))
-                    .and_then(|()| std::fs::rename(&part, &file))
+                return match std::fs::set_permissions(
+                    &part,
+                    std::fs::Permissions::from_mode(killswitch::UPDATE_FILE_MODE),
+                )
+                .and_then(|()| std::fs::rename(&part, &file))
                 {
-                    Ok(()) => Response::Fetched { path: file.to_string_lossy().into_owned(), bytes },
+                    Ok(()) => Response::Fetched {
+                        path: file.to_string_lossy().into_owned(),
+                        bytes,
+                    },
                     Err(e) => {
                         let _ = std::fs::remove_file(&part);
-                        Response::Error { message: format!("cannot place the download: {e}") }
+                        Response::Error {
+                            message: format!("cannot place the download: {e}"),
+                        }
                     }
                 };
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&part);
-                return Response::Error { message: format!("download from {}: {e}", target.host) };
+                return Response::Error {
+                    message: format!("download from {}: {e}", target.host),
+                };
             }
         }
     }
     let _ = std::fs::remove_file(&part);
-    Response::Error { message: "too many redirects".into() }
+    Response::Error {
+        message: "too many redirects".into(),
+    }
 }
 
 /// Whether the app named in the cache still counts as there. Only a folder that exists with the
 /// bundle missing cancels the boot block; an unreachable folder keeps it (fail closed).
 fn bundle_present(file: &Persisted) -> bool {
     match file {
-        Persisted::Armed(f) => killswitch::bundle_state(Path::new(&f.bundle)) != killswitch::BundleState::Gone,
+        Persisted::Armed(f) => {
+            killswitch::bundle_state(Path::new(&f.bundle)) != killswitch::BundleState::Gone
+        }
         _ => false,
     }
 }
@@ -627,7 +765,11 @@ fn bundle_present(file: &Persisted) -> bool {
 /// local network and DHCP (fail closed).
 async fn boot_block(shared: &Shared) {
     let (file, kernel, gateway) = match tokio::task::spawn_blocking(|| {
-        (killswitch::read_persist(), killswitch::kernel_anchor(), killswitch::current_gateway())
+        (
+            killswitch::read_persist(),
+            killswitch::kernel_anchor(),
+            killswitch::current_gateway(),
+        )
     })
     .await
     {
@@ -644,21 +786,35 @@ async fn boot_block(shared: &Shared) {
     match plan {
         BootPlan::Nothing => {}
         BootPlan::Forget => {
-            tracing::warn!("the app named in killswitch.json is gone: block after reboot is removed");
+            tracing::warn!(
+                "the app named in killswitch.json is gone: block after reboot is removed"
+            );
             if let Err(e) = killswitch::remove_persist() {
                 tracing::error!("{e:#}");
             }
         }
         BootPlan::Adopt(servers) => {
             let phase = killswitch::adopted_phase(&kernel);
-            tracing::info!("kill switch rules from before this helper start ({}): keeping them", phase.name());
-            if let Err(e) = engage(&mut s, Engaged::new(phase, servers, gateway, Vec::new())).await {
+            tracing::info!(
+                "kill switch rules from before this helper start ({}): keeping them",
+                phase.name()
+            );
+            if let Err(e) = engage(&mut s, Engaged::new(phase, servers, gateway, Vec::new())).await
+            {
                 tracing::error!("kill switch: cannot adopt the rules: {e:#}");
             }
         }
         BootPlan::Boot(servers) => {
-            tracing::info!("block after reboot: {} saved server address(es)", servers.len());
-            if let Err(e) = engage(&mut s, Engaged::new(Phase::Boot, servers, gateway, Vec::new())).await {
+            tracing::info!(
+                "block after reboot: {} saved server address(es)",
+                servers.len()
+            );
+            if let Err(e) = engage(
+                &mut s,
+                Engaged::new(Phase::Boot, servers, gateway, Vec::new()),
+            )
+            .await
+            {
                 tracing::error!("kill switch: cannot apply the boot block: {e:#}");
             }
         }
@@ -675,7 +831,10 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 hold_after_engine_stop(&mut s).await;
             }
             let (upload, download) = s.engine.as_ref().map_or((0, 0), |e| {
-                (e.stats().upload.load(Ordering::Relaxed), e.stats().download.load(Ordering::Relaxed))
+                (
+                    e.stats().upload.load(Ordering::Relaxed),
+                    e.stats().download.load(Ordering::Relaxed),
+                )
             });
             Response::Status(Status {
                 version: VERSION.into(),
@@ -684,7 +843,12 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 upload,
                 download,
                 standby: s.engine.as_ref().is_some_and(Engine::is_standby),
-                block: Some(s.block.as_ref().map_or("off", |b| b.phase.name()).to_string()),
+                block: Some(
+                    s.block
+                        .as_ref()
+                        .map_or("off", |b| b.phase.name())
+                        .to_string(),
+                ),
                 persist_armed: s.persist_armed,
                 github_direct: s.github_on,
             })
@@ -696,13 +860,23 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                     engine.set_standby(on);
                     Response::Ok
                 }
-                None => Response::Error { message: "not running".into() },
+                None => Response::Error {
+                    message: "not running".into(),
+                },
             }
         }
-        Request::Update { server, routing, geo_dir } => {
+        Request::Update {
+            server,
+            routing,
+            geo_dir,
+        } => {
             let geo_dir = match stage_geo(geo_dir, uid).await {
                 Ok(d) => d,
-                Err(e) => return Response::Error { message: format!("{e:#}") },
+                Err(e) => {
+                    return Response::Error {
+                        message: format!("{e:#}"),
+                    };
+                }
             };
             // With the kill switch on, the new server is resolved before anything changes. If that
             // fails, the session keeps its current, working server (fail closed).
@@ -719,12 +893,16 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             };
             let mut s = shared.lock().await;
             let Some(engine) = s.engine.as_ref() else {
-                return Response::Error { message: "not running".into() };
+                return Response::Error {
+                    message: "not running".into(),
+                };
             };
             if let Some(routing) = routing
                 && let Err(e) = engine.set_routing(&routing, &geo_dir)
             {
-                return Response::Error { message: format!("{e:#}") };
+                return Response::Error {
+                    message: format!("{e:#}"),
+                };
             }
             if let Some(server) = server {
                 // With the block on, the engine dials the resolved address and keeps the host name.
@@ -733,15 +911,24 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                     None => *server,
                 };
                 if let Err(e) = engine.set_server(config).await {
-                    return Response::Error { message: format!("{e:#}") };
+                    return Response::Error {
+                        message: format!("{e:#}"),
+                    };
                 }
             }
             // The new endpoints replace the old ones in one load, after the engine uses them.
             if let Some(ep) = endpoints {
                 if let Some(block) = s.block.clone() {
-                    let next = Engaged::new(block.phase.clone(), ep.list.clone(), block.gateway, s.github_ips.clone());
+                    let next = Engaged::new(
+                        block.phase.clone(),
+                        ep.list.clone(),
+                        block.gateway,
+                        s.github_ips.clone(),
+                    );
                     if let Err(e) = engage(&mut s, next).await {
-                        return Response::Error { message: format!("kill switch: {e:#}") };
+                        return Response::Error {
+                            message: format!("kill switch: {e:#}"),
+                        };
                     }
                 }
                 if ep.fresh
@@ -756,31 +943,45 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             let mut s = shared.lock().await;
             stop(&mut s).await;
             // Only a Session block changes. Boot and Held have no engine already; Off stays off.
-            let Some(block) = s.block.clone() else { return Response::Ok };
+            let Some(block) = s.block.clone() else {
+                return Response::Ok;
+            };
             if !matches!(block.phase, Phase::Session { .. }) {
                 return Response::Ok;
             }
             let next = held_from(&s, &block);
             match engage(&mut s, next).await {
                 Ok(()) => Response::Ok,
-                Err(e) => Response::Error { message: format!("kill switch: {e:#}") },
+                Err(e) => Response::Error {
+                    message: format!("kill switch: {e:#}"),
+                },
             }
         }
-        Request::Persist { armed, server, bundle } => {
+        Request::Persist {
+            armed,
+            server,
+            bundle,
+        } => {
             if !armed {
                 return match killswitch::remove_persist() {
                     Ok(()) => {
                         shared.lock().await.persist_armed = false;
                         Response::Ok
                     }
-                    Err(e) => Response::Error { message: format!("{e:#}") },
+                    Err(e) => Response::Error {
+                        message: format!("{e:#}"),
+                    },
                 };
             }
             let (Some(server), Some(bundle)) = (server, bundle) else {
-                return Response::Error { message: "block after reboot needs the server and the app bundle".into() };
+                return Response::Error {
+                    message: "block after reboot needs the server and the app bundle".into(),
+                };
             };
             if !Path::new(&bundle).is_absolute() {
-                return Response::Error { message: "the app bundle path must be absolute".into() };
+                return Response::Error {
+                    message: "the app bundle path must be absolute".into(),
+                };
             }
             let resolved = match endpoints_for(shared, &server).await {
                 Ok(r) => r,
@@ -791,18 +992,24 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                         shared.lock().await.persist_armed = true;
                         return Response::Ok;
                     }
-                    return Response::Error { message: format!("cannot resolve the server: {e:#}") };
+                    return Response::Error {
+                        message: format!("cannot resolve the server: {e:#}"),
+                    };
                 }
             };
             let Some(file) = PersistFile::from_endpoints(&resolved.list, bundle) else {
-                return Response::Error { message: "no usable server address to remember".into() };
+                return Response::Error {
+                    message: "no usable server address to remember".into(),
+                };
             };
             match killswitch::write_persist(&file) {
                 Ok(()) => {
                     shared.lock().await.persist_armed = true;
                     Response::Ok
                 }
-                Err(e) => Response::Error { message: format!("{e:#}") },
+                Err(e) => Response::Error {
+                    message: format!("{e:#}"),
+                },
             }
         }
         Request::GithubDirect { on } => {
@@ -815,7 +1022,9 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 {
                     let next = held_from(&s, &block);
                     if let Err(e) = engage(&mut s, next).await {
-                        return Response::Error { message: format!("kill switch: {e:#}") };
+                        return Response::Error {
+                            message: format!("kill switch: {e:#}"),
+                        };
                     }
                 }
                 return Response::Ok;
@@ -830,7 +1039,10 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             ips.sort();
             ips.dedup();
             if ips.is_empty() {
-                return Response::Error { message: "GitHub direct updates: none of the GitHub hosts could be resolved".into() };
+                return Response::Error {
+                    message: "GitHub direct updates: none of the GitHub hosts could be resolved"
+                        .into(),
+                };
             }
             let mut s = shared.lock().await;
             s.github_on = true;
@@ -840,7 +1052,9 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             {
                 let next = held_from(&s, &block);
                 if let Err(e) = engage(&mut s, next).await {
-                    return Response::Error { message: format!("kill switch: {e:#}") };
+                    return Response::Error {
+                        message: format!("kill switch: {e:#}"),
+                    };
                 }
             }
             Response::Ok
@@ -857,18 +1071,36 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 Ok(()) => Response::Ok,
                 Err(e) => {
                     tracing::error!("kill switch could not be lifted: {e:#}");
-                    Response::Error { message: format!("kill switch could not be lifted: {e:#}") }
+                    Response::Error {
+                        message: format!("kill switch could not be lifted: {e:#}"),
+                    }
                 }
             }
         }
-        Request::Start { server, routing, geo_dir, mixed_port, routes, standby, killswitch } => {
+        Request::Start {
+            server,
+            routing,
+            geo_dir,
+            mixed_port,
+            routes,
+            standby,
+            killswitch,
+        } => {
             let geo_dir = match stage_geo(geo_dir, uid).await {
                 Ok(d) => d,
-                Err(e) => return Response::Error { message: format!("{e:#}") },
+                Err(e) => {
+                    return Response::Error {
+                        message: format!("{e:#}"),
+                    };
+                }
             };
             let dns_backup = match dns_backup_path() {
                 Ok(p) => p,
-                Err(e) => return Response::Error { message: format!("{e:#}") },
+                Err(e) => {
+                    return Response::Error {
+                        message: format!("{e:#}"),
+                    };
+                }
             };
             if killswitch && !killswitch::SUPPORTED {
                 tracing::warn!("kill switch requested on a platform without a packet filter");
@@ -879,12 +1111,20 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
             let endpoints = if kill {
                 match endpoints_for(shared, &server).await {
                     Ok(ep) => Some(ep),
-                    Err(e) => return Response::Error { message: format!("kill switch: {e:#}") },
+                    Err(e) => {
+                        return Response::Error {
+                            message: format!("kill switch: {e:#}"),
+                        };
+                    }
                 }
             } else {
                 None
             };
-            let gateway = if kill { gateway_now(shared).await } else { None };
+            let gateway = if kill {
+                gateway_now(shared).await
+            } else {
+                None
+            };
             let mut s = shared.lock().await;
             // The engine dials the resolved address and keeps the host name for SNI and Host.
             let config_server = match &endpoints {
@@ -899,12 +1139,16 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 Some(ep) => {
                     let next = Engaged::new(Phase::Boot, ep.list.clone(), gateway, Vec::new());
                     if let Err(e) = engage(&mut s, next).await {
-                        return Response::Error { message: format!("kill switch: {e:#}") };
+                        return Response::Error {
+                            message: format!("kill switch: {e:#}"),
+                        };
                     }
                 }
                 None => {
                     if let Err(e) = lift(&mut s, "Start without the kill switch").await {
-                        return Response::Error { message: format!("clearing old kill switch rules: {e:#}") };
+                        return Response::Error {
+                            message: format!("clearing old kill switch rules: {e:#}"),
+                        };
                     }
                 }
             }
@@ -914,7 +1158,11 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 server: config_server,
                 routing,
                 geo_dir,
-                tun: Some(TunOptions { mtu: 1500, dns_backup, routes }),
+                tun: Some(TunOptions {
+                    mtu: 1500,
+                    dns_backup,
+                    routes,
+                }),
             };
             match Engine::start_with_standby(config, standby).await {
                 Ok(engine) => {
@@ -922,27 +1170,44 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                     if let Some(endpoints) = endpoints {
                         // Second load: the TUN device joins the rules, and root's own traffic passes
                         // (Session). The Boot rules stay in force until this one is loaded.
-                        let engine_tun = s.engine.as_ref().and_then(Engine::tun_name).unwrap_or_default();
-                        let tun = tokio::task::spawn_blocking(move || killswitch::current_tun(&engine_tun))
-                            .await
-                            .ok()
-                            .flatten();
+                        let engine_tun = s
+                            .engine
+                            .as_ref()
+                            .and_then(Engine::tun_name)
+                            .unwrap_or_default();
+                        let tun = tokio::task::spawn_blocking(move || {
+                            killswitch::current_tun(&engine_tun)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
                         let Some(tun) = tun else {
                             // Without the TUN device in the rules the session cannot reach the
                             // internet: stop it, keep the block (fail closed).
                             tracing::error!("kill switch: no TUN route after start, stopping TUN");
                             stop(&mut s).await;
-                            return Response::Error { message: "kill switch: TUN has no route".into() };
+                            return Response::Error {
+                                message: "kill switch: TUN has no route".into(),
+                            };
                         };
-                        let next = Engaged::new(Phase::Session { tun }, endpoints.list.clone(), gateway, Vec::new());
+                        let next = Engaged::new(
+                            Phase::Session { tun },
+                            endpoints.list.clone(),
+                            gateway,
+                            Vec::new(),
+                        );
                         if let Err(e) = engage(&mut s, next).await {
                             stop(&mut s).await;
-                            return Response::Error { message: format!("kill switch: {e:#}") };
+                            return Response::Error {
+                                message: format!("kill switch: {e:#}"),
+                            };
                         }
                         if endpoints.fresh
                             && let Err(e) = killswitch::refresh_persist(&endpoints.list)
                         {
-                            tracing::warn!("block after reboot: cannot update killswitch.json: {e:#}");
+                            tracing::warn!(
+                                "block after reboot: cannot update killswitch.json: {e:#}"
+                            );
                         }
                     }
                     let shared = shared.clone();
@@ -953,7 +1218,12 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                                 tracing::info!("client {client_pid} exited, stopping TUN");
                                 break;
                             }
-                            let dead = shared.lock().await.engine.as_ref().is_some_and(Engine::tun_failed);
+                            let dead = shared
+                                .lock()
+                                .await
+                                .engine
+                                .as_ref()
+                                .is_some_and(Engine::tun_failed);
                             if dead {
                                 tracing::error!("TUN packet loop died, stopping TUN");
                                 break;
@@ -974,7 +1244,9 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                     if s.block.is_some() {
                         tracing::warn!("TUN failed to start: kill switch keeps blocking");
                     }
-                    Response::Error { message: format!("{e:#}") }
+                    Response::Error {
+                        message: format!("{e:#}"),
+                    }
                 }
             }
         }
@@ -988,7 +1260,11 @@ async fn serve(mut conn: UnixStream, allowed_uid: u32, shared: Shared) -> Result
         bail!("rejected client uid {uid}");
     }
     // The watcher needs a real client pid: 0 would make kill(0, 0) succeed forever.
-    let Some(client_pid) = cred.pid().and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0) else {
+    let Some(client_pid) = cred
+        .pid()
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&p| p > 0)
+    else {
         bail!("cannot determine client pid");
     };
     let (r, mut w) = conn.split();
@@ -1006,7 +1282,9 @@ async fn serve(mut conn: UnixStream, allowed_uid: u32, shared: Shared) -> Result
     }
     let resp = match serde_json::from_str::<Request>(&line) {
         Ok(req) => handle(req, &shared, uid, client_pid).await,
-        Err(e) => Response::Error { message: format!("{} {e}", veil_helper::BAD_REQUEST) },
+        Err(e) => Response::Error {
+            message: format!("{} {e}", veil_helper::BAD_REQUEST),
+        },
     };
     let mut out = serde_json::to_vec(&resp)?;
     out.push(b'\n');
@@ -1016,7 +1294,9 @@ async fn serve(mut conn: UnixStream, allowed_uid: u32, shared: Shared) -> Result
 
 fn init_tracing() {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
         .with_ansi(false)
         // launchd keeps stderr in /var/log/dev.veil.helper.log.
         .with_writer(std::io::stderr)
@@ -1044,7 +1324,9 @@ fn boot_block_main() -> Result<()> {
     match killswitch::boot_plan("", &file, bundle_present(&file)) {
         BootPlan::Nothing | BootPlan::Adopt(_) => Ok(()),
         BootPlan::Forget => {
-            tracing::warn!("the app named in killswitch.json is gone: block after reboot is removed");
+            tracing::warn!(
+                "the app named in killswitch.json is gone: block after reboot is removed"
+            );
             if let Err(e) = killswitch::remove_persist() {
                 tracing::error!("{e:#}");
             }
@@ -1052,12 +1334,17 @@ fn boot_block_main() -> Result<()> {
         }
         BootPlan::Boot(servers) => {
             let gateway = killswitch::current_gateway();
-            tracing::info!("block after reboot: {} saved server address(es)", servers.len());
+            tracing::info!(
+                "block after reboot: {} saved server address(es)",
+                servers.len()
+            );
             match load_boot(servers.clone(), gateway) {
                 Ok(()) => Ok(()),
                 // The saved servers failed to load: the full block without a server still holds (fail closed).
                 Err(e) if !servers.is_empty() => {
-                    tracing::error!("kill switch: the saved servers failed to load ({e:#}); no server is allowed");
+                    tracing::error!(
+                        "kill switch: the saved servers failed to load ({e:#}); no server is allowed"
+                    );
                     load_boot(Vec::new(), gateway)
                 }
                 Err(e) => Err(e),
@@ -1106,7 +1393,10 @@ async fn serve_main() -> Result<()> {
         .ok()
         .and_then(|p| veil_helper::file_hash(&p).ok())
         .unwrap_or_default();
-    let shared: Shared = Arc::new(Mutex::new(State { binary_hash, ..Default::default() }));
+    let shared: Shared = Arc::new(Mutex::new(State {
+        binary_hash,
+        ..Default::default()
+    }));
     boot_block(&shared).await;
     tokio::spawn(watchdog(shared.clone()));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -1150,7 +1440,12 @@ mod tests {
             // Retry on a name collision; any other failure (e.g. read-only home) skips the test.
             for _ in 0..5 {
                 let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let p = home.join(format!(".veil-geo-test-{}-{}-{}", std::process::id(), nanos, n));
+                let p = home.join(format!(
+                    ".veil-geo-test-{}-{}-{}",
+                    std::process::id(),
+                    nanos,
+                    n
+                ));
                 match std::fs::create_dir(&p) {
                     Ok(()) => return Some(TmpDir(p)),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1244,7 +1539,10 @@ mod tests {
     }
 
     fn src_dst(tag: &str) -> (TmpDir, TmpDir) {
-        (scratch(&format!("{tag}-src")), scratch(&format!("{tag}-dst")))
+        (
+            scratch(&format!("{tag}-src")),
+            scratch(&format!("{tag}-dst")),
+        )
     }
 
     #[test]
@@ -1254,7 +1552,10 @@ mod tests {
         std::fs::write(src.0.join("geosite.dat"), b"site-data").unwrap();
         copy_geo_files(&src.0, &dst.0, current_uid(), 1024).unwrap();
         assert_eq!(std::fs::read(dst.0.join("geoip.dat")).unwrap(), b"ip-data");
-        assert_eq!(std::fs::read(dst.0.join("geosite.dat")).unwrap(), b"site-data");
+        assert_eq!(
+            std::fs::read(dst.0.join("geosite.dat")).unwrap(),
+            b"site-data"
+        );
         // No temp files left behind.
         assert_eq!(std::fs::read_dir(&dst.0).unwrap().count(), 2);
     }
@@ -1351,10 +1652,26 @@ mod tests {
         let dst = base.join("dst");
         std::fs::create_dir(&dst).unwrap();
         // Same file through the clean path works...
-        copy_geo_file_canonical(&base.join("real/geo"), &dst, "geoip.dat", current_uid(), 1024).unwrap();
+        copy_geo_file_canonical(
+            &base.join("real/geo"),
+            &dst,
+            "geoip.dat",
+            current_uid(),
+            1024,
+        )
+        .unwrap();
         std::fs::remove_file(dst.join("geoip.dat")).unwrap();
         // ...but not through a swapped-in intermediate symlink.
-        assert!(copy_geo_file_canonical(&base.join("link/geo"), &dst, "geoip.dat", current_uid(), 1024).is_err());
+        assert!(
+            copy_geo_file_canonical(
+                &base.join("link/geo"),
+                &dst,
+                "geoip.dat",
+                current_uid(),
+                1024
+            )
+            .is_err()
+        );
         assert!(!dst.join("geoip.dat").exists());
     }
 
@@ -1367,9 +1684,21 @@ mod tests {
         std::fs::create_dir_all(base.join("real/stage")).unwrap();
         std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
         // symlink on an intermediate component of the destination
-        assert!(copy_geo_file_canonical(&src, &base.join("link/stage"), "geoip.dat", current_uid(), 1024).is_err());
+        assert!(
+            copy_geo_file_canonical(
+                &src,
+                &base.join("link/stage"),
+                "geoip.dat",
+                current_uid(),
+                1024
+            )
+            .is_err()
+        );
         // symlink as the destination directory itself
-        assert!(copy_geo_file_canonical(&src, &base.join("link"), "geoip.dat", current_uid(), 1024).is_err());
+        assert!(
+            copy_geo_file_canonical(&src, &base.join("link"), "geoip.dat", current_uid(), 1024)
+                .is_err()
+        );
         assert!(!base.join("real/stage/geoip.dat").exists());
         assert!(!base.join("real/geoip.dat").exists());
     }

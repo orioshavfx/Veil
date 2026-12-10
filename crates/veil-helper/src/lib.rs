@@ -152,10 +152,20 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{INSTALL_PATH, SOCKET_PATH, UNIT_PATH, call, install, uninstall};
 
+/// Plans for the Windows helper that need no Windows API (names, SDDL, binPath, step order). Compiled
+/// on Windows and in tests, so the plans are checked on every platform.
+#[cfg(any(windows, test))]
+pub mod windows_plan;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{call, install, uninstall};
+pub use windows::{call, install, install_elevated, uninstall, uninstall_elevated};
+/// Win32 wrappers for the Windows helper (security, service control, files, the registry).
+#[cfg(windows)]
+pub mod windows_native;
+/// The Windows service: SCM entry point, named-pipe server and request handler.
+#[cfg(windows)]
+pub mod daemon_windows;
 
 #[cfg(test)]
 mod tests {
