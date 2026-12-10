@@ -2,6 +2,7 @@
 
 mod autostart;
 mod core;
+mod plan;
 mod popover;
 mod updater;
 
@@ -293,7 +294,9 @@ async fn update_tray(app: &AppHandle) {
     let core = app.state::<Mutex<Core>>();
     let info = core.lock().await.tray_info();
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let tip = if info.connected {
+        let tip = if info.connected && info.stalled {
+            format!("Veil — Connected, server not responding: {}", info.server_name)
+        } else if info.connected {
             format!("Veil — Connected: {}", info.server_name)
         } else if info.standby {
             "Veil — Standby: VPN traffic blocked".into()
@@ -326,7 +329,9 @@ fn clip(s: &str, max: usize) -> String {
 const MENU_MAX_SERVERS: usize = 20;
 
 fn tray_menu(app: &AppHandle, info: &TrayInfo) -> tauri::Result<Menu<tauri::Wry>> {
-    let status = if info.connected {
+    let status = if info.connected && info.stalled {
+        format!("Server not responding · {}", clip(&info.server_name, 40))
+    } else if info.connected {
         format!("Connected · {}", clip(&info.server_name, 40))
     } else if info.standby {
         "Standby · VPN traffic blocked".to_string()
@@ -352,6 +357,12 @@ fn tray_menu(app: &AppHandle, info: &TrayInfo) -> tauri::Result<Menu<tauri::Wry>
         .unwrap_or(info.preset.as_str());
     let preset = MenuItem::with_id(app, "info-preset", format!("Routing: {preset_label}"), false, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", if info.connected { "Disconnect" } else { "Connect" }, true, None::<&str>)?;
+    // Only while the server does not answer: connect again without a disconnect.
+    let reconnect = if info.stalled {
+        Some(MenuItem::with_id(app, "reconnect", "Reconnect", true, None::<&str>)?)
+    } else {
+        None
+    };
 
     // Server submenu.
     let mut server_items: Vec<Box<dyn IsMenuItem<tauri::Wry>>> = Vec::new();
@@ -391,24 +402,28 @@ fn tray_menu(app: &AppHandle, info: &TrayInfo) -> tauri::Result<Menu<tauri::Wry>
 
     let show = MenuItem::with_id(app, "show", "Open Veil", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Veil", true, None::<&str>)?;
-    Menu::with_items(
-        app,
-        &[
-            &header,
-            &proto,
-            &preset,
-            &PredefinedMenuItem::separator(app)?,
-            &toggle,
-            &PredefinedMenuItem::separator(app)?,
-            &servers,
-            &mode,
-            &routing,
-            &PredefinedMenuItem::separator(app)?,
-            &show,
-            &PredefinedMenuItem::separator(app)?,
-            &quit,
-        ],
-    )
+    let sep_a = PredefinedMenuItem::separator(app)?;
+    let sep_b = PredefinedMenuItem::separator(app)?;
+    let sep_c = PredefinedMenuItem::separator(app)?;
+    let sep_d = PredefinedMenuItem::separator(app)?;
+    let mut items: Vec<&dyn IsMenuItem<tauri::Wry>> = Vec::new();
+    items.push(&header);
+    items.push(&proto);
+    items.push(&preset);
+    items.push(&sep_a);
+    if let Some(item) = &reconnect {
+        items.push(item);
+    }
+    items.push(&toggle);
+    items.push(&sep_b);
+    items.push(&servers);
+    items.push(&mode);
+    items.push(&routing);
+    items.push(&sep_c);
+    items.push(&show);
+    items.push(&sep_d);
+    items.push(&quit);
+    Menu::with_items(app, &items)
 }
 
 fn show_window(app: &AppHandle) {
@@ -752,6 +767,20 @@ fn main() {
                                 quit_for_relaunch(&app, relaunch);
                             });
                         }
+                        "reconnect" => {
+                            tauri::async_runtime::spawn(async move {
+                                let (r, relaunch) = {
+                                    let core = app.state::<Mutex<Core>>();
+                                    let mut c = core.lock().await;
+                                    (c.connect().await, c.take_relaunch())
+                                };
+                                if let Err(e) = r {
+                                    tracing::error!("{e:#}");
+                                }
+                                update_tray(&app).await;
+                                quit_for_relaunch(&app, relaunch);
+                            });
+                        }
                         "show" => show_window(&app),
                         "quit" => app.exit(0),
                         "mode:proxy" | "mode:tun" => {
@@ -846,6 +875,7 @@ fn main() {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     use crate::core::{STANDBY_CHECK_EVERY, StandbyReply, StandbyVerdict, standby_check, tun_check};
+                    use crate::plan::{cached_notice, connections_failing, endpoint_cached};
                     #[derive(Clone, Copy, PartialEq, Eq)]
                     enum WatchTarget {
                         Standby(u64),
@@ -880,9 +910,19 @@ fn main() {
                             continue;
                         };
                         let query = tokio::task::spawn_blocking(veil_helper::status);
-                        let reply = match tokio::time::timeout(Duration::from_secs(10), query).await {
-                            Ok(Ok(Ok(s))) => StandbyReply::Status { running: s.running, standby: s.standby },
-                            _ => StandbyReply::Failed,
+                        let status = match tokio::time::timeout(Duration::from_secs(10), query).await {
+                            Ok(Ok(Ok(s))) => Some(s),
+                            _ => None,
+                        };
+                        let cached = status.as_ref().is_some_and(|s| endpoint_cached(s.endpoints_source.as_deref()));
+                        let reply = match &status {
+                            Some(s) => StandbyReply::Status {
+                                running: s.running,
+                                standby: s.standby,
+                                stalled: s.stalled,
+                                cached,
+                            },
+                            None => StandbyReply::Failed,
                         };
                         let (verdict, in_a_row) = match target {
                             WatchTarget::Standby(_) => standby_check(reply, failures),
@@ -891,6 +931,22 @@ fn main() {
                         failures = in_a_row;
                         if reply == StandbyReply::Failed {
                             tracing::warn!("TUN helper check: helper did not answer ({failures} in a row)");
+                        }
+                        // The health of a session that holds: stalled or not, the note about the address,
+                        // and an automatic reconnect when connections fail (see `Core::auto_reconnect`).
+                        if let (WatchTarget::Active(token), Some(s), StandbyVerdict::Holds) = (target, &status, verdict)
+                        {
+                            let notice = cached.then(|| cached_notice(&s.endpoints));
+                            let changed = {
+                                let core = handle.state::<Mutex<Core>>();
+                                let mut c = core.lock().await;
+                                let changed = c.note_health(token, s.stalled, notice);
+                                let reconnected = c.auto_reconnect(token, connections_failing(s.proxy_failures)).await;
+                                changed || reconnected
+                            };
+                            if changed {
+                                update_tray(&handle).await;
+                            }
                         }
                         if verdict == StandbyVerdict::Lost && !EXITING.load(std::sync::atomic::Ordering::SeqCst) {
                             let lost = match target {

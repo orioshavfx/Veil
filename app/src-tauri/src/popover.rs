@@ -179,9 +179,13 @@ pub struct PopoverState {
     connected: bool,
     /// Disconnected, but the TUN is on standby and blocks VPN traffic (kill switch).
     standby: bool,
+    /// Connected, but the server does not answer (TUN only).
+    stalled: bool,
     server_name: Option<String>,
     mode: ConnectionMode,
     tun_available: bool,
+    /// A note that is not an error (see `UiState::notice`).
+    notice: Option<String>,
     error: Option<String>,
     /// Whether the list shows pinned servers (false: the first few, with a hint).
     pinned: bool,
@@ -209,9 +213,11 @@ fn view(core: &Core) -> PopoverState {
     PopoverState {
         connected: core.is_connected(),
         standby: core.is_standby(),
+        stalled: core.is_stalled(),
         server_name: selected.map(|p| p.name.clone()),
         mode: state.settings.mode,
         tun_available: crate::core::TUN_AVAILABLE,
+        notice: core.notice().map(str::to_string),
         error: core.last_error().map(str::to_string),
         pinned,
         has_servers: !state.profiles.is_empty(),

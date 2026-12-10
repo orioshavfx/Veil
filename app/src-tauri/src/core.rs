@@ -13,6 +13,8 @@ use veil_config::{PRESETS, RoutingRule, Subscription, SubscriptionUsage, geodata
 use veil_engine::rules::Rules;
 use veil_engine::{Engine, EngineConfig};
 
+use crate::plan::{Session, Step, UserEvent, cached_notice, decide_auto_reconnect, plan, session_of};
+
 /// `Tun` (through the privileged helper) exists on macOS only; Windows runs TUN inside the app.
 #[cfg_attr(windows, allow(dead_code))]
 enum Conn {
@@ -37,6 +39,15 @@ pub struct Core {
     tun_epoch: u64,
     connected_at: Option<Instant>,
     last_error: Option<String>,
+    /// The TUN session is up but the helper reports that the server does not answer (see
+    /// `note_health`). Only ever set for an active TUN session, never on standby.
+    stalled: bool,
+    /// A note that is not an error: the server is dialled at its last known address.
+    notice: Option<String>,
+    /// An automatic reconnect was made in the current stall episode (see `auto_reconnect`).
+    auto_reconnect_done: bool,
+    /// When the last automatic reconnect was made, of any episode (the backoff).
+    last_auto_reconnect: Option<Instant>,
     /// Set after the app started an elevated copy of itself and should now quit.
     relaunch: bool,
     /// Started by `--connect-tun`: never ask for elevation again (no UAC loops).
@@ -94,6 +105,10 @@ pub struct UiState {
     block_after_reboot: bool,
     /// macOS: updates download through the helper from GitHub, not through the VPN.
     updates_direct: bool,
+    /// Connected, but the server does not answer: the tunnel is stalled (TUN only).
+    stalled: bool,
+    /// A note that is not an error, e.g. the server is reached at its last known address.
+    notice: Option<String>,
     error: Option<String>,
     port: u16,
     /// `macos` or `windows`, for platform-specific texts in the UI.
@@ -106,6 +121,7 @@ pub struct UiState {
 pub struct TrayInfo {
     pub connected: bool,
     pub standby: bool,
+    pub stalled: bool,
     pub selected: Option<Uuid>,
     pub server_name: String,
     pub protocol: Option<&'static str>,
@@ -197,6 +213,10 @@ impl Core {
             tun_epoch: 0,
             connected_at: None,
             last_error,
+            stalled: false,
+            notice: None,
+            auto_reconnect_done: false,
+            last_auto_reconnect: None,
             relaunch: false,
             no_relaunch: false,
             elevated_started: false,
@@ -252,6 +272,8 @@ impl Core {
             presets: PRESETS.to_vec(),
             connected: self.is_connected(),
             standby: self.standby,
+            stalled: self.stalled,
+            notice: self.notice.clone(),
             kill_switch: self.state.settings.kill_switch,
             standby_available: STANDBY_AVAILABLE,
             check_updates: self.state.settings.check_updates,
@@ -294,11 +316,20 @@ impl Core {
         self.standby
     }
 
+    /// Connected through TUN, but the server does not answer (see `note_health`).
+    pub fn is_stalled(&self) -> bool {
+        self.session() == Session::Stalled
+    }
+
+    /// The note that is not an error: the server is dialled at its last known address.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
     fn session(&self) -> Session {
-        match (&self.conn, self.standby) {
-            (None, _) => Session::Off,
-            (Some(_), false) => Session::Running,
-            (Some(_), true) => Session::Standby,
+        match &self.conn {
+            None => Session::Off,
+            Some(conn) => session_of(matches!(conn, Conn::Tun), self.standby, self.stalled),
         }
     }
 
@@ -337,6 +368,7 @@ impl Core {
         TrayInfo {
             connected: self.is_connected(),
             standby: self.standby,
+            stalled: self.stalled,
             selected: selected.map(|p| p.id),
             server_name: selected.map(|p| p.name.clone()).unwrap_or_default(),
             protocol: selected.map(|p| p.server.protocol.name()),
@@ -817,12 +849,15 @@ impl Core {
         geodata::ensure_available(&routing, self.store.dir())?;
         match plan(self.session(), UserEvent::Connect, self.standby_allowed()) {
             Step::Nothing => return Ok(()),
+            // A stalled tunnel: the helper dials the server again, TUN and kill switch stay.
+            Step::Reconnect => return self.reconnect_tun(&profile.server).await,
             Step::Resume => match self.resume(&profile.server, &routing).await {
                 Ok(()) => {
                     // The helper let VPN traffic through again: the app must not go on
                     // treating the session as standby (the standby watch would then call the
                     // helper's "no standby" a lost one and stop the TUN a second later).
                     self.standby = false;
+                    self.clear_stall();
                     self.tun_epoch += 1;
                     self.connected_at = Some(Instant::now());
                     return Ok(());
@@ -848,6 +883,7 @@ impl Core {
                     routing,
                     geo_dir: self.store.dir().to_path_buf(),
                     tun: None,
+                    endpoints: None,
                 })
                 .await?;
                 let sysproxy = self.state.settings.set_system_proxy;
@@ -893,6 +929,7 @@ impl Core {
                             dns_backup: self.store.dir().join("dns-backup.json"),
                             routes: TunRoutes::All,
                         }),
+                        endpoints: None,
                     })
                     .await?;
                     self.conn = Some(Conn::Proxy { engine: Box::new(engine), sysproxy: false });
@@ -918,6 +955,7 @@ impl Core {
                     };
                     tokio::task::spawn_blocking(move || veil_helper::call(&req)).await??;
                     self.conn = Some(Conn::Tun);
+                    self.clear_stall();
                     self.tun_epoch += 1;
                 }
             }
@@ -972,6 +1010,7 @@ impl Core {
             Ok(()) => {
                 self.conn = Some(Conn::Tun);
                 self.standby = true;
+                self.clear_stall();
                 self.standby_epoch += 1;
                 self.connected_at = None;
                 // The helper accepted Start, which engages the block: the "not confirmed" note is over.
@@ -1093,6 +1132,7 @@ impl Core {
                 match r {
                     Ok(()) => {
                         self.standby = true;
+                        self.clear_stall();
                         self.standby_epoch += 1;
                         self.connected_at = None;
                         tracing::info!("standby: VPN traffic blocked");
@@ -1130,6 +1170,7 @@ impl Core {
             tracing::info!("disconnecting");
         }
         self.standby = false;
+        self.clear_stall();
         match self.conn.take() {
             Some(Conn::Proxy { engine, sysproxy }) => {
                 if sysproxy && let Err(e) = veil_sysproxy::restore(&self.proxy_backup()) {
@@ -1223,8 +1264,92 @@ impl Core {
     /// dropped its tunnel and the kill switch rules must stay: a helper Stop would lift them.
     fn drop_tun_locally(&mut self) {
         self.standby = false;
+        self.clear_stall();
         self.conn = None;
         self.connected_at = None;
+    }
+
+    /// Forgets the stall state: the session it belonged to is gone, on standby, or replaced.
+    fn clear_stall(&mut self) {
+        self.stalled = false;
+        self.notice = None;
+        self.auto_reconnect_done = false;
+    }
+
+    /// The helper watch reports the health of the active TUN session that `token` names: stalled
+    /// (the UI then says the server does not answer) or not, and the note about the address in
+    /// use. True when what is shown changed.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    pub fn note_health(&mut self, token: u64, stalled: bool, notice: Option<String>) -> bool {
+        if self.tun_token() != Some(token) {
+            return false;
+        }
+        let changed = self.stalled != stalled || self.notice != notice;
+        if stalled && !self.stalled {
+            tracing::warn!("the VPN server does not answer: the tunnel is stalled");
+        } else if !stalled && self.stalled {
+            tracing::info!("the VPN server answers again");
+        }
+        self.stalled = stalled;
+        self.notice = notice;
+        if !stalled {
+            // The episode is over: a later stall may reconnect automatically once more.
+            self.auto_reconnect_done = false;
+        }
+        changed
+    }
+
+    /// Called by the helper watch while the tunnel is stalled: reconnects by itself, at most once
+    /// per stall episode, and only when connections fail rather than the server being silent
+    /// (see `decide_auto_reconnect`). True when a reconnect was made.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    pub async fn auto_reconnect(&mut self, token: u64, failing: bool) -> bool {
+        if self.tun_token() != Some(token) {
+            return false;
+        }
+        let since = self.last_auto_reconnect.map(|t| t.elapsed());
+        if !decide_auto_reconnect(self.stalled, failing, self.auto_reconnect_done, since) {
+            return false;
+        }
+        self.auto_reconnect_done = true;
+        self.last_auto_reconnect = Some(Instant::now());
+        let Some(profile) = self.state.selected_profile().cloned() else {
+            return false;
+        };
+        tracing::info!("the tunnel is stalled and connections fail: reconnecting");
+        if let Err(e) = self.reconnect_tun(&profile.server).await {
+            tracing::warn!("automatic reconnect: {e:#}");
+        }
+        true
+    }
+
+    /// A stalled session that is asked to connect: the helper re-resolves the server and dials the
+    /// addresses it finds, keeping TUN, routes and the kill switch (`Request::Reconnect`). On failure
+    /// the tunnel stays stalled and the helper's message is the error.
+    async fn reconnect_tun(&mut self, server: &veil_config::ServerConfig) -> Result<()> {
+        let req = veil_helper::Request::Reconnect { server: Box::new(server.clone()) };
+        let answer = tokio::task::spawn_blocking(move || helper_answer(veil_helper::call(&req)))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
+        match answer {
+            Ok(veil_helper::Response::Reconnected { endpoints, cached, .. }) => {
+                tracing::info!("reconnected: dialling {}", endpoints.join(", "));
+                self.stalled = false;
+                self.last_error = None;
+                self.notice = cached.then(|| cached_notice(&endpoints));
+                Ok(())
+            }
+            Ok(other) => {
+                let e = anyhow::anyhow!("unexpected answer from the helper: {other:?}");
+                self.last_error = Some(format!("{e:#}"));
+                Err(e)
+            }
+            Err(e) => {
+                self.last_error = Some(format!("{e:#}"));
+                Err(e)
+            }
+        }
     }
 
     /// Active (non-standby) helper TUN session token to watch without holding the core lock.
@@ -1397,8 +1522,9 @@ const STANDBY_MAX_FAILURES: u32 = 2;
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StandbyReply {
-    /// The helper answered.
-    Status { running: bool, standby: bool },
+    /// The helper answered. `stalled`: the VPN does not answer (see `Core::note_health`);
+    /// `cached`: the server is dialled at a last known address, not a fresh resolution.
+    Status { running: bool, standby: bool, stalled: bool, cached: bool },
     /// No answer: not reachable, an error, a timeout.
     Failed,
 }
@@ -1416,7 +1542,7 @@ pub enum StandbyVerdict {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub fn standby_check(reply: StandbyReply, failures: u32) -> (StandbyVerdict, u32) {
     match reply {
-        StandbyReply::Status { running: true, standby: true } => (StandbyVerdict::Holds, 0),
+        StandbyReply::Status { running: true, standby: true, .. } => (StandbyVerdict::Holds, 0),
         StandbyReply::Status { .. } => (StandbyVerdict::Lost, 0),
         StandbyReply::Failed => {
             let failures = failures.saturating_add(1);
@@ -1431,7 +1557,8 @@ pub fn standby_check(reply: StandbyReply, failures: u32) -> (StandbyVerdict, u32
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub fn tun_check(reply: StandbyReply, failures: u32) -> (StandbyVerdict, u32) {
     match reply {
-        StandbyReply::Status { running: true, standby: false } => (StandbyVerdict::Holds, 0),
+        // A stall is not "lost": the session still runs and the helper still holds it.
+        StandbyReply::Status { running: true, standby: false, .. } => (StandbyVerdict::Holds, 0),
         StandbyReply::Status { .. } => (StandbyVerdict::Lost, 0),
         StandbyReply::Failed => {
             let failures = failures.saturating_add(1);
@@ -1446,63 +1573,6 @@ fn helper_ok(resp: veil_helper::Response) -> Result<()> {
     match resp {
         veil_helper::Response::Error { message } => bail!("{message}"),
         _ => Ok(()),
-    }
-}
-
-/// The connection as far as the kill switch is concerned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Session {
-    Off,
-    Running,
-    /// TUN up, VPN traffic refused.
-    Standby,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UserEvent {
-    Connect,
-    /// The user's "Disconnect".
-    Disconnect,
-    /// The app is quitting.
-    Quit,
-    /// Mode or kill switch changed.
-    SettingsChanged,
-}
-
-/// What to do with the helper.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Step {
-    Nothing,
-    /// A new session (`Start`).
-    Start,
-    /// `Standby { on: false }` (after an `Update`).
-    Resume,
-    /// `Standby { on: true }`; on failure a full stop.
-    EnterStandby,
-    /// Full `Stop`: tunnel, routes and DNS removed.
-    Stop,
-    /// `Stop`, then `Start`.
-    Restart,
-}
-
-/// The kill switch decisions, free of I/O. `standby_allowed`: kill switch on, TUN mode,
-/// TUN in the helper (see `Core::standby_allowed`).
-fn plan(session: Session, event: UserEvent, standby_allowed: bool) -> Step {
-    use {Session as S, Step as T, UserEvent as E};
-    match (event, session) {
-        (E::Connect, S::Off) => T::Start,
-        (E::Connect, S::Running) => T::Nothing,
-        (E::Connect, S::Standby) if standby_allowed => T::Resume,
-        (E::Connect, S::Standby) => T::Restart,
-        (E::Disconnect, S::Running) if standby_allowed => T::EnterStandby,
-        (E::Disconnect, S::Running) => T::Stop,
-        (E::Disconnect, S::Standby) if standby_allowed => T::Nothing,
-        (E::Disconnect, S::Standby) => T::Stop,
-        (E::Disconnect, S::Off) => T::Nothing,
-        (E::Quit, S::Off) => T::Nothing,
-        (E::Quit, _) => T::Stop,
-        (E::SettingsChanged, S::Standby) if !standby_allowed => T::Stop,
-        (E::SettingsChanged, _) => T::Nothing,
     }
 }
 
@@ -1832,66 +1902,32 @@ mod kill_switch_option_tests {
 
 #[cfg(test)]
 mod standby_tests {
-    use super::{Session, Step, UserEvent, plan};
-
-    #[test]
-    fn disconnect_goes_to_standby_only_with_the_kill_switch() {
-        assert_eq!(plan(Session::Running, UserEvent::Disconnect, true), Step::EnterStandby);
-        assert_eq!(plan(Session::Running, UserEvent::Disconnect, false), Step::Stop);
-        assert_eq!(plan(Session::Off, UserEvent::Disconnect, true), Step::Nothing);
-        assert_eq!(plan(Session::Off, UserEvent::Disconnect, false), Step::Nothing);
-        // Already off (standby): a second click changes nothing; without permission it stops.
-        assert_eq!(plan(Session::Standby, UserEvent::Disconnect, true), Step::Nothing);
-        assert_eq!(plan(Session::Standby, UserEvent::Disconnect, false), Step::Stop);
-    }
-
-    #[test]
-    fn connect_resumes_from_standby() {
-        assert_eq!(plan(Session::Off, UserEvent::Connect, true), Step::Start);
-        assert_eq!(plan(Session::Off, UserEvent::Connect, false), Step::Start);
-        assert_eq!(plan(Session::Running, UserEvent::Connect, true), Step::Nothing);
-        assert_eq!(plan(Session::Standby, UserEvent::Connect, true), Step::Resume);
-        assert_eq!(plan(Session::Standby, UserEvent::Connect, false), Step::Restart);
-    }
-
-    #[test]
-    fn quit_always_stops() {
-        for allowed in [true, false] {
-            assert_eq!(plan(Session::Running, UserEvent::Quit, allowed), Step::Stop);
-            assert_eq!(plan(Session::Standby, UserEvent::Quit, allowed), Step::Stop);
-            assert_eq!(plan(Session::Off, UserEvent::Quit, allowed), Step::Nothing);
-        }
-    }
-
-    #[test]
-    fn settings_change_ends_a_standby_that_is_no_longer_allowed() {
-        // Mode switched to Proxy, or the kill switch turned off.
-        assert_eq!(plan(Session::Standby, UserEvent::SettingsChanged, false), Step::Stop);
-        assert_eq!(plan(Session::Standby, UserEvent::SettingsChanged, true), Step::Nothing);
-        // A running or stopped session is left to the mode switch itself.
-        for allowed in [true, false] {
-            assert_eq!(plan(Session::Running, UserEvent::SettingsChanged, allowed), Step::Nothing);
-            assert_eq!(plan(Session::Off, UserEvent::SettingsChanged, allowed), Step::Nothing);
-        }
+    /// Helper answers as the watch sees them; `stalled` and `cached` play no part in standby.
+    fn status(running: bool, standby: bool) -> super::StandbyReply {
+        super::StandbyReply::Status { running, standby, stalled: false, cached: false }
     }
 
     #[test]
     fn standby_holds_while_the_helper_says_so() {
         use super::{StandbyReply as R, StandbyVerdict as V, standby_check};
-        let ok = R::Status { running: true, standby: true };
+        let ok = status(true, true);
         assert_eq!(standby_check(ok, 0), (V::Holds, 0));
         // A good answer clears an earlier failure.
         assert_eq!(standby_check(ok, 1), (V::Holds, 0));
+        assert_eq!(
+            standby_check(R::Status { running: true, standby: true, stalled: true, cached: true }, 0),
+            (V::Holds, 0)
+        );
     }
 
     #[test]
     fn standby_ends_on_a_plain_answer_that_it_is_gone() {
-        use super::{StandbyReply as R, StandbyVerdict as V, standby_check};
+        use super::{StandbyVerdict as V, standby_check};
         // Helper restarted or its TUN loop died: not running.
-        assert_eq!(standby_check(R::Status { running: false, standby: false }, 0), (V::Lost, 0));
-        assert_eq!(standby_check(R::Status { running: false, standby: true }, 0), (V::Lost, 0));
+        assert_eq!(standby_check(status(false, false), 0), (V::Lost, 0));
+        assert_eq!(standby_check(status(false, true), 0), (V::Lost, 0));
         // Running, but letting VPN traffic through: not the standby the UI shows.
-        assert_eq!(standby_check(R::Status { running: true, standby: false }, 0), (V::Lost, 0));
+        assert_eq!(standby_check(status(true, false), 0), (V::Lost, 0));
     }
 
     #[test]
@@ -1902,9 +1938,44 @@ mod standby_tests {
         assert_eq!(standby_check(R::Failed, n), (V::Lost, 2));
         // Failure, answer, failure: never two in a row.
         let (_, n) = standby_check(R::Failed, 0);
-        let (_, n) = standby_check(R::Status { running: true, standby: true }, n);
+        let (_, n) = standby_check(status(true, true), n);
         assert_eq!(standby_check(R::Failed, n), (V::Holds, 1));
         assert_eq!(standby_check(R::Failed, u32::MAX), (V::Lost, u32::MAX));
+    }
+
+    /// A stalled active TUN is still held by the helper: the watch does not call it lost.
+    #[test]
+    fn a_stall_is_not_a_lost_tun() {
+        use super::{StandbyReply as R, StandbyVerdict as V, tun_check};
+        let stalled = |running, cached| R::Status { running, standby: false, stalled: true, cached };
+        assert_eq!(tun_check(stalled(true, false), 0), (V::Holds, 0));
+        assert_eq!(tun_check(stalled(true, true), 0), (V::Holds, 0));
+        assert_eq!(tun_check(stalled(false, false), 0), (V::Lost, 0));
+    }
+
+    /// The stall belongs to one active TUN session: a report for another session changes nothing,
+    /// and the snapshot shows the stall and its note.
+    #[test]
+    fn stall_is_per_session_and_shown() {
+        use crate::plan::Session;
+        use veil_config::store::Store;
+        let dir = std::env::temp_dir().join(format!("veil-stall-{}", uuid::Uuid::new_v4()));
+        let mut core = super::Core::open_store(Store::open(&dir).unwrap()).unwrap();
+        core.conn = Some(super::Conn::Tun);
+        core.tun_epoch = 1;
+        let token = core.tun_token().unwrap();
+        assert!(core.note_health(token, true, Some("a note".into())));
+        assert_eq!(core.session(), Session::Stalled);
+        let snap = serde_json::to_value(core.snapshot()).unwrap();
+        assert_eq!((snap["connected"].as_bool(), snap["stalled"].as_bool()), (Some(true), Some(true)));
+        assert_eq!(snap["notice"], "a note");
+        // A report for another session changes nothing.
+        assert!(!core.note_health(token + 1, false, None));
+        assert!(core.stalled);
+        // On standby a stall does not apply: the session is standby.
+        core.standby = true;
+        assert_eq!(core.session(), Session::Standby);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A check that saw an old standby must not end a new one, nor a session not on standby.
@@ -1963,6 +2034,7 @@ mod standby_tests {
     /// The whole decision through `Core`: which sessions may go on standby.
     #[test]
     fn standby_allowed_needs_kill_switch_and_tun() {
+        use crate::plan::Session;
         use veil_config::store::{ConnectionMode, Store};
         let dir = std::env::temp_dir().join(format!("veil-standby-{}", uuid::Uuid::new_v4()));
         let mut core = super::Core::open_store(Store::open(&dir).unwrap()).unwrap();
