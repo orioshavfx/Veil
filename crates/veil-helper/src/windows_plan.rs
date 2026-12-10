@@ -58,6 +58,74 @@ pub fn path_is_within(child: &str, parent: &str) -> bool {
     c == p || c.starts_with(&format!("{p}\\"))
 }
 
+// Access rights (winnt.h), as they appear in an ACE mask.
+pub const FILE_ADD_FILE: u32 = 0x0000_0002;
+pub const FILE_WRITE_DATA: u32 = 0x0000_0002;
+pub const FILE_ADD_SUBDIRECTORY: u32 = 0x0000_0004;
+pub const FILE_APPEND_DATA: u32 = 0x0000_0004;
+pub const FILE_WRITE_EA: u32 = 0x0000_0010;
+pub const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+pub const DELETE: u32 = 0x0001_0000;
+pub const WRITE_DAC: u32 = 0x0004_0000;
+pub const WRITE_OWNER: u32 = 0x0008_0000;
+pub const GENERIC_WRITE: u32 = 0x4000_0000;
+pub const GENERIC_ALL: u32 = 0x1000_0000;
+
+/// Every right that lets a principal change a folder or the files in it.
+pub const WRITE_RIGHTS: u32 = FILE_ADD_FILE
+    | FILE_WRITE_DATA
+    | FILE_ADD_SUBDIRECTORY
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_WRITE_ATTRIBUTES
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | GENERIC_WRITE
+    | GENERIC_ALL;
+
+/// Groups that stand for ordinary users: none of them may hold a write right on the helper's folder.
+const BROAD_SIDS: [(&str, &str); 5] = [
+    ("S-1-1-0", "Everyone"),
+    ("S-1-5-11", "Authenticated Users"),
+    ("S-1-5-32-545", "Users"),
+    ("S-1-5-4", "Interactive"),
+    ("S-1-5-7", "Anonymous Logon"),
+];
+
+/// The only accounts that may own the helper's folder: SYSTEM, Administrators, TrustedInstaller.
+const TRUSTED_OWNER_SIDS: [&str; 3] = [
+    "S-1-5-18",
+    "S-1-5-32-544",
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+];
+
+/// Decides whether the folder the helper installs from is safe to install from, given its owner and its
+/// allowed access entries (`(sid string, access mask)`, from the DACL). `dacl` is `None` for a NULL DACL,
+/// which gives everyone full access. Returns the reason for a refusal, which names the offending entry.
+/// Only allow entries are passed in: a deny entry takes rights away, so leaving it out is the safe side.
+pub fn source_folder_refusal(owner: &str, dacl: Option<&[(&str, u32)]>) -> Result<(), String> {
+    if !TRUSTED_OWNER_SIDS.contains(&owner) {
+        return Err(format!(
+            "the folder is owned by {owner}, not by SYSTEM, Administrators or TrustedInstaller"
+        ));
+    }
+    let Some(entries) = dacl else {
+        return Err(
+            "the folder has no access list (a NULL DACL), so everyone can write to it".into(),
+        );
+    };
+    for &(sid, mask) in entries {
+        if mask & WRITE_RIGHTS == 0 {
+            continue;
+        }
+        if let Some((_, name)) = BROAD_SIDS.iter().find(|(broad, _)| *broad == sid) {
+            return Err(format!("{name} ({sid}) can write to the folder"));
+        }
+    }
+    Ok(())
+}
+
 /// The pipe's security descriptor: SYSTEM has full access, the installing user may read and write.
 pub fn pipe_sddl(user_sid: &str) -> Result<String, String> {
     if !valid_sid(user_sid) {
@@ -257,5 +325,107 @@ mod tests {
         assert!(at(UninstallStep::DeleteService) < at(UninstallStep::RemoveFiles));
         assert!(at(UninstallStep::RemoveFiles) < at(UninstallStep::RemoveStateDirs));
         assert_eq!(steps[steps.len() - 1], UninstallStep::RemoveStateDirs);
+    }
+
+    const ADMINS: &str = "S-1-5-32-544";
+    const SYSTEM: &str = "S-1-5-18";
+    const USERS: &str = "S-1-5-32-545";
+    const AUTHENTICATED: &str = "S-1-5-11";
+    /// FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES | FILE_EXECUTE | READ_CONTROL | SYNCHRONIZE
+    const READ_EXECUTE: u32 = 0x0012_00A9;
+    const FULL: u32 = 0x001F_01FF;
+
+    #[test]
+    fn source_folder_refuses_users_with_write() {
+        let dacl = [(ADMINS, FULL), (USERS, READ_EXECUTE | FILE_ADD_FILE)];
+        let err = source_folder_refusal(ADMINS, Some(&dacl)).unwrap_err();
+        assert!(err.contains("Users (S-1-5-32-545)"), "{err}");
+    }
+
+    #[test]
+    fn source_folder_refuses_authenticated_users_with_write() {
+        let dacl = [
+            (ADMINS, FULL),
+            (AUTHENTICATED, READ_EXECUTE | GENERIC_WRITE),
+        ];
+        let err = source_folder_refusal(SYSTEM, Some(&dacl)).unwrap_err();
+        assert!(err.contains("Authenticated Users"), "{err}");
+    }
+
+    #[test]
+    fn source_folder_refuses_every_write_right_for_a_broad_group() {
+        let rights = [
+            FILE_ADD_FILE,
+            FILE_WRITE_DATA,
+            FILE_ADD_SUBDIRECTORY,
+            FILE_APPEND_DATA,
+            FILE_WRITE_EA,
+            FILE_WRITE_ATTRIBUTES,
+            DELETE,
+            WRITE_DAC,
+            WRITE_OWNER,
+            GENERIC_WRITE,
+            GENERIC_ALL,
+        ];
+        for right in rights {
+            let dacl = [(ADMINS, FULL), (USERS, right)];
+            assert!(
+                source_folder_refusal(ADMINS, Some(&dacl)).is_err(),
+                "right {right:#x} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn source_folder_refuses_write_for_each_broad_group() {
+        for sid in ["S-1-1-0", AUTHENTICATED, USERS, "S-1-5-4", "S-1-5-7"] {
+            let dacl = [(ADMINS, FULL), (sid, FILE_WRITE_DATA)];
+            assert!(
+                source_folder_refusal(ADMINS, Some(&dacl)).is_err(),
+                "{sid} with write must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn source_folder_accepts_administrators_only() {
+        let dacl = [(SYSTEM, FULL), (ADMINS, FULL)];
+        assert_eq!(source_folder_refusal(SYSTEM, Some(&dacl)), Ok(()));
+        assert_eq!(source_folder_refusal(ADMINS, Some(&dacl)), Ok(()));
+    }
+
+    #[test]
+    fn source_folder_accepts_users_with_read_only() {
+        let dacl = [
+            (ADMINS, FULL),
+            (USERS, READ_EXECUTE),
+            (AUTHENTICATED, READ_EXECUTE),
+        ];
+        assert_eq!(source_folder_refusal(ADMINS, Some(&dacl)), Ok(()));
+    }
+
+    #[test]
+    fn source_folder_refuses_a_user_owner_even_with_a_safe_dacl() {
+        let dacl = [(ADMINS, FULL), (USERS, READ_EXECUTE)];
+        let err = source_folder_refusal(USERS, Some(&dacl)).unwrap_err();
+        assert!(err.contains("owned by S-1-5-32-545"), "{err}");
+    }
+
+    #[test]
+    fn source_folder_accepts_trustedinstaller_as_owner() {
+        let ti = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        let dacl = [(ti, FULL)];
+        assert_eq!(source_folder_refusal(ti, Some(&dacl)), Ok(()));
+    }
+
+    #[test]
+    fn source_folder_refuses_an_unknown_owner() {
+        let dacl = [(ADMINS, FULL)];
+        assert!(source_folder_refusal("S-1-5-21-1111-2222-3333-1001", Some(&dacl)).is_err());
+    }
+
+    #[test]
+    fn source_folder_refuses_a_null_dacl() {
+        assert!(source_folder_refusal(ADMINS, None).is_err());
     }
 }

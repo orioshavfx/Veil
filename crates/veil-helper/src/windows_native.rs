@@ -24,11 +24,12 @@ use windows_sys::Win32::Security::Authorization::{
     SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl, GetSidSubAuthority,
-    GetSidSubAuthorityCount, GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, RevertToSelf, SECURITY_ATTRIBUTES,
-    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel,
-    TokenUser, WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+    DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsWellKnownSid,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, RevertToSelf,
+    SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+    TokenIntegrityLevel, TokenUser, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, DELETE, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING,
@@ -386,6 +387,86 @@ pub fn path_owner_is(path: &Path, owner: &Sid) -> Result<bool> {
         );
     }
     Ok(unsafe { EqualSid(owner_ptr, owner.as_ptr()) } != 0)
+}
+
+/// A folder's owner (SID string) and its allowed entries (`(SID string, mask)`), or `None` for a NULL DACL.
+pub type FolderSecurity = (String, Option<Vec<(String, u32)>>);
+
+/// The owner (as a SID string) and the allowed access entries of the folder at `path`, as `(SID string,
+/// access mask)`. `None` means a NULL DACL, which gives everyone full access. Deny and audit entries are
+/// left out (a deny takes rights away); any other entry type is an error, since it may grant access in a
+/// way this check does not read.
+pub fn folder_security(path: &Path) -> Result<FolderSecurity> {
+    /// `ACCESS_ALLOWED_ACE_TYPE` and the deny and audit types (winnt.h), as the header's `AceType` byte.
+    const ACCESS_ALLOWED: u8 = 0;
+    const ACCESS_DENIED: u8 = 1;
+    const SYSTEM_AUDIT: u8 = 2;
+    const SYSTEM_ALARM: u8 = 3;
+
+    let p = wide_path(path);
+    let mut owner_ptr: *mut c_void = null_mut();
+    let mut dacl: *mut ACL = null_mut();
+    let mut sd: *mut c_void = null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            p.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner_ptr,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut sd,
+        )
+    };
+    // The owner and the DACL point into `sd`, so it lives until the end of this function.
+    let _sd = LocalBox(sd);
+    if status != 0 || owner_ptr.is_null() {
+        bail!(
+            "cannot read the security of {} (Windows error {status})",
+            path.display()
+        );
+    }
+    let owner = sid_to_string(owner_ptr)?;
+    if dacl.is_null() {
+        return Ok((owner, None));
+    }
+    let mut info = ACL_SIZE_INFORMATION::default();
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(last_error("GetAclInformation"));
+    }
+    let mut entries = Vec::with_capacity(info.AceCount as usize);
+    for index in 0..info.AceCount {
+        let mut ace: *mut c_void = null_mut();
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+            return Err(last_error("GetAce"));
+        }
+        let kind = unsafe { (*(ace as *const ACE_HEADER)).AceType };
+        match kind {
+            ACCESS_ALLOWED => {
+                let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
+                // The SID follows the mask inside the ACE.
+                let sid = unsafe {
+                    (ace as *mut u8).add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart))
+                };
+                entries.push((sid_to_string(sid.cast())?, allowed.Mask));
+            }
+            ACCESS_DENIED | SYSTEM_AUDIT | SYSTEM_ALARM => {}
+            other => bail!(
+                "{} has an access entry of type {other} that this check cannot read",
+                path.display()
+            ),
+        }
+    }
+    Ok((owner, Some(entries)))
 }
 
 /// Whether the owner of an open file is `owner`. Uses the handle, so the check is about the file that is

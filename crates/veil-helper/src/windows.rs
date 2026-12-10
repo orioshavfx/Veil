@@ -173,6 +173,9 @@ pub fn install_elevated(sid: &str) -> Result<()> {
     }
     let source = std::env::current_exe().context("cannot find the helper binary")?;
     let source_dir = source.parent().context("the helper binary has no folder")?;
+    // Before anything is copied: a folder that ordinary users can write to would let them swap the
+    // binary that runs here as administrator.
+    check_source_folder(source_dir)?;
     let dll_source = source_dir.join(plan::DLL_NAME);
     if !dll_source.is_file() {
         bail!("{} is missing next to the helper", plan::DLL_NAME);
@@ -211,6 +214,18 @@ pub fn install_elevated(sid: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuses to install from `dir` unless its owner and access list keep ordinary users out of it.
+fn check_source_folder(dir: &Path) -> Result<()> {
+    let (owner, dacl) = native::folder_security(dir)?;
+    let entries: Option<Vec<(&str, u32)>> = dacl.as_ref().map(|list| {
+        list.iter()
+            .map(|(sid, mask)| (sid.as_str(), *mask))
+            .collect()
+    });
+    plan::source_folder_refusal(&owner, entries.as_deref())
+        .map_err(|why| anyhow::anyhow!("refusing to install from {}: {why}", dir.display()))
 }
 
 /// The folders: the install folder inherits the admin-only ACL of Program Files; the state folders carry the
