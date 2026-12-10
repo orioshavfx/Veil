@@ -377,7 +377,12 @@ mod nrpt {
 }
 
 impl Tun {
-    pub(crate) async fn start(shared: Arc<Shared>, opts: TunOptions, server: &ServerConfig) -> Result<Self> {
+    pub(crate) async fn start(
+        shared: Arc<Shared>,
+        opts: TunOptions,
+        server: &ServerConfig,
+        endpoints: &[IpAddr],
+    ) -> Result<Self> {
         #[cfg(unix)]
         if unsafe { libc::geteuid() } != 0 {
             anyhow::bail!("TUN mode needs root: run with sudo");
@@ -423,7 +428,7 @@ impl Tun {
             // From here on the system depends on this process: have someone watch it.
             #[cfg(windows)]
             veil_sysproxy::spawn_tun_guard();
-            tun.server_changed(server).await;
+            tun.server_changed(server, endpoints).await;
             // Last, with the stack running and the server reachable around the tunnel.
             #[cfg(windows)]
             if !crate::engine::shutting_down() {
@@ -672,18 +677,24 @@ impl Tun {
         }
     }
 
-    /// Routes the (new) proxy server's address around the tunnel.
+    /// Routes the (new) proxy server's addresses around the tunnel: every address in `endpoints`
+    /// when the engine dials a list, otherwise the ones the server name resolves to.
     /// The server is remembered even without a gateway: the network watcher routes it
     /// once there is one, and again through every new gateway.
-    pub(crate) async fn server_changed(&self, server: &ServerConfig) {
-        let addr = Address::from_host(&server.address, server.port);
-        let ips: Vec<IpAddr> = match dial::resolve(&addr).await {
-            Ok(a) => a.iter().map(|s| s.ip()).collect(),
-            Err(e) => {
-                tracing::warn!("cannot resolve server for host route: {e}");
-                return;
+    pub(crate) async fn server_changed(&self, server: &ServerConfig, endpoints: &[IpAddr]) {
+        let resolved: Vec<IpAddr> = if endpoints.is_empty() {
+            let addr = Address::from_host(&server.address, server.port);
+            match dial::resolve(&addr).await {
+                Ok(a) => a.iter().map(|s| s.ip()).collect(),
+                Err(e) => {
+                    tracing::warn!("cannot resolve server for host route: {e}");
+                    return;
+                }
             }
+        } else {
+            Vec::new()
         };
+        let ips = host_route_ips(endpoints, resolved);
         // Held across the route changes: the watcher must not re-route meanwhile.
         let mut net = self.net.lock().await;
         for ip in &ips {
@@ -846,6 +857,20 @@ async fn undo_routes(name: String, phys: String, scoped_default: bool) {
         }
     })
     .await;
+}
+
+/// The addresses that get a host route around the tunnel: the endpoints the engine dials when it
+/// was given a list (every one of them, so a new address does not go through the TUN), otherwise
+/// the addresses the server name resolved to. Duplicates are dropped, order kept.
+fn host_route_ips(endpoints: &[IpAddr], resolved: Vec<IpAddr>) -> Vec<IpAddr> {
+    let source = if endpoints.is_empty() { resolved } else { endpoints.to_vec() };
+    let mut ips: Vec<IpAddr> = Vec::with_capacity(source.len());
+    for ip in source {
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    ips
 }
 
 /// Adds host routes through `gw`; returns the ones added. Blocking.
@@ -1049,6 +1074,20 @@ async fn forward_dns(query: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_routes_follow_the_endpoint_list() {
+        let a: IpAddr = "203.0.113.7".parse().unwrap();
+        let b: IpAddr = "203.0.113.8".parse().unwrap();
+        let v6: IpAddr = "2001:db8::7".parse().unwrap();
+        // With a list, the resolved names are ignored: every endpoint gets its route.
+        assert_eq!(host_route_ips(&[a, b, v6], vec![a]), vec![a, b, v6]);
+        // Duplicates in the list are routed once.
+        assert_eq!(host_route_ips(&[a, b, a], Vec::new()), vec![a, b]);
+        // Without a list, the single-host behaviour: what the name resolved to.
+        assert_eq!(host_route_ips(&[], vec![b, a, b]), vec![b, a]);
+        assert!(host_route_ips(&[], Vec::new()).is_empty());
+    }
 
     #[test]
     fn fake_pool() {

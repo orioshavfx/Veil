@@ -287,7 +287,7 @@ impl Engine {
             }
         });
         let tun = match config.tun {
-            Some(opts) => match Tun::start(shared_for_tun, opts, &config.server).await {
+            Some(opts) => match Tun::start(shared_for_tun, opts, &config.server, config.endpoints.as_deref().unwrap_or(&[])).await {
                 Ok(t) => Some(t),
                 Err(e) => {
                     // Wait until the listener is really closed, so a retry can bind the port again.
@@ -319,13 +319,14 @@ impl Engine {
     }
 
     async fn switch_server(&self, server: ServerConfig, endpoints: Option<Vec<IpAddr>>) -> Result<()> {
+        let routed = endpoints.clone().unwrap_or_default();
         let proxy = match endpoints {
             Some(ips) => ProxyOutbound::with_endpoints(server.clone(), ips),
             None => ProxyOutbound::new(server.clone()),
         };
         let outbound: Arc<dyn veil_proto::Outbound> = Arc::new(proxy.context("invalid server config")?);
         if let Some(tun) = &self.tun {
-            tun.server_changed(&server).await;
+            tun.server_changed(&server, &routed).await;
         }
         self.shared.router.set_proxy(outbound.clone());
         self.shared.liveness.reset();
