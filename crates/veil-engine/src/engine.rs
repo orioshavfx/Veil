@@ -331,6 +331,11 @@ impl Engine {
     /// [`note_panic`]): the tunnel cannot be trusted any more, the engine should be stopped
     /// the normal way. Elsewhere a panic alone does not end the TUN: it leaves nothing
     /// behind in the system that would outlive the process.
+    /// The name of this engine's TUN device (`veil0` on Linux), or None without one.
+    pub fn tun_name(&self) -> Option<String> {
+        self.tun.as_ref().map(|t| t.name().to_string())
+    }
+
     pub fn tun_failed(&self) -> bool {
         let panicked = cfg!(windows) && TUN_PANICKED.load(Ordering::SeqCst);
         self.tun.as_ref().is_some_and(|t| t.is_dead() || panicked)

@@ -9,11 +9,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+use crate::killswitch;
 use crate::{LABEL, Request, Response, VERSION, is_current, status};
 
 pub const SOCKET_PATH: &str = "/run/dev.veil.helper.sock";
 pub const INSTALL_PATH: &str = "/usr/local/libexec/veil-helper";
 pub const UNIT_PATH: &str = "/etc/systemd/system/dev.veil.helper.service";
+/// The unit file name of the oneshot that restores the block after reboot (see [`boot_unit`]).
+pub const BOOT_UNIT_NAME: &str = "dev.veil.killswitch-boot.service";
+pub const BOOT_UNIT_PATH: &str = "/etc/systemd/system/dev.veil.killswitch-boot.service";
 
 /// Sends one request and waits for the response.
 pub fn call(req: &Request) -> Result<Response> {
@@ -24,8 +28,9 @@ pub fn call(req: &Request) -> Result<Response> {
     s.write_all(&line)?;
     let mut resp = String::new();
     BufReader::new(s).read_line(&mut resp)?;
-    let resp: Response = serde_json::from_str(&resp)
-        .context("bad response from the TUN helper (it may belong to another version of Veil; connect again to reinstall it)")?;
+    let resp: Response = serde_json::from_str(&resp).context(
+        "bad response from the TUN helper (it may belong to another version of Veil; connect again to reinstall it)",
+    )?;
     if let Response::Error { message } = &resp {
         bail!("{}", crate::error_text(message));
     }
@@ -36,11 +41,13 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// The helper's service. It starts after the boot block (which must be in place before any traffic
+/// can leave), and after `network-pre.target`, as the network managers order themselves.
 fn unit(uid: u32) -> String {
     format!(
         "[Unit]\n\
 Description=Veil TUN helper\n\
-After=network-online.target\n\
+After=network-pre.target {BOOT_UNIT_NAME}\n\
 \n\
 [Service]\n\
 Type=simple\n\
@@ -53,8 +60,35 @@ WantedBy=multi-user.target\n"
     )
 }
 
-/// Installs (or upgrades) the systemd helper; asks for an administrator password via pkexec
-/// unless already running as root.
+/// The unit that restores the block after reboot. It runs after the local filesystems and completes
+/// before `network-pre.target`, which NetworkManager, networkd, ifupdown and ConnMan order themselves
+/// after. It has no `ExecStop`, so shutdown never flushes the rules.
+fn boot_unit() -> String {
+    format!(
+        "[Unit]\n\
+Description=Veil kill switch: block after reboot\n\
+DefaultDependencies=no\n\
+Wants=network-pre.target\n\
+Before=network-pre.target shutdown.target\n\
+After=local-fs.target\n\
+Conflicts=shutdown.target\n\
+RequiresMountsFor={state_dir}\n\
+ConditionPathExists={cache}\n\
+\n\
+[Service]\n\
+Type=oneshot\n\
+RemainAfterExit=yes\n\
+ExecStart={INSTALL_PATH} --boot-block\n\
+\n\
+[Install]\n\
+WantedBy=sysinit.target\n",
+        state_dir = killswitch::STATE_DIR,
+        cache = killswitch::persist_path(),
+    )
+}
+
+/// Installs (or upgrades) the systemd helper and its boot block; asks for an administrator password via
+/// pkexec unless already running as root.
 pub fn install(helper_binary: &Path) -> Result<()> {
     if !helper_binary.exists() {
         bail!("helper binary not found at {}", helper_binary.display());
@@ -65,12 +99,17 @@ pub fn install(helper_binary: &Path) -> Result<()> {
     std::fs::DirBuilder::new().mode(0o700).create(&stage).context("cannot create stage directory")?;
     let staged_bin = stage.join("veil-helper");
     let staged_unit = stage.join(format!("{LABEL}.service"));
+    let staged_boot = stage.join(BOOT_UNIT_NAME);
     std::fs::copy(helper_binary, &staged_bin).context("cannot stage helper binary")?;
     std::fs::write(&staged_unit, unit(uid))?;
+    std::fs::write(&staged_boot, boot_unit())?;
     let bin_hash = crate::file_hash(&staged_bin)?;
     let unit_hash = crate::file_hash(&staged_unit)?;
+    let boot_hash = crate::file_hash(&staged_boot)?;
     let bin = shell_quote(&staged_bin.to_string_lossy());
     let unit_src = shell_quote(&staged_unit.to_string_lossy());
+    let boot_src = shell_quote(&staged_boot.to_string_lossy());
+    // The boot unit is enabled, not started: starting it now would only re-run the boot block.
     let script = format!(
         "systemctl stop {LABEL}.service 2>/dev/null || true; \
          mkdir -p /usr/local/libexec && \
@@ -82,7 +121,12 @@ pub fn install(helper_binary: &Path) -> Result<()> {
          chown root:root {UNIT_PATH} && \
          chmod 644 {UNIT_PATH} && \
          [ \"$(sha256sum {UNIT_PATH} | cut -d' ' -f1)\" = {unit_hash} ] && \
+         cp -f {boot_src} {BOOT_UNIT_PATH} && \
+         chown root:root {BOOT_UNIT_PATH} && \
+         chmod 644 {BOOT_UNIT_PATH} && \
+         [ \"$(sha256sum {BOOT_UNIT_PATH} | cut -d' ' -f1)\" = {boot_hash} ] && \
          systemctl daemon-reload && \
+         systemctl enable {BOOT_UNIT_NAME} && \
          systemctl enable --now {LABEL}.service"
     );
     let result = run_as_admin(&script);
@@ -100,13 +144,33 @@ pub fn install(helper_binary: &Path) -> Result<()> {
     }
 }
 
-pub fn uninstall() -> Result<()> {
-    let script = format!(
-        "systemctl disable --now {LABEL}.service 2>/dev/null || true; \
-         rm -f {UNIT_PATH} {INSTALL_PATH} {SOCKET_PATH}; \
+/// The uninstall script, in the order the kill switch needs (design section 8):
+/// 1. stop the helper, so its watchdog cannot put the table back;
+/// 2. remove the cache, so no block is restored at the next boot;
+/// 3. remove the table with nft (the Off script, fed on stdin);
+/// 4. disable both units;
+/// 5. remove the units, the binary and the socket;
+/// 6. reload systemd.
+///
+/// Any failure before step 5 stops the script, so the units (and the means to lift the table) stay.
+pub fn uninstall_script() -> String {
+    let [nft_main, nft_fallback] = killswitch::nft::NFT_PATHS;
+    let off = shell_quote(killswitch::nft::OFF_SCRIPT);
+    let cache = shell_quote(&killswitch::persist_path());
+    format!(
+        "systemctl stop {LABEL}.service 2>/dev/null || [ ! -e {UNIT_PATH} ] || exit 1; \
+         rm -f {cache} || exit 1; \
+         N={nft_main}; [ -x \"$N\" ] || N={nft_fallback}; \
+         if [ -x \"$N\" ]; then printf '%s' {off} | \"$N\" -f - || exit 1; fi; \
+         if [ -e {BOOT_UNIT_PATH} ]; then systemctl disable {BOOT_UNIT_NAME} || exit 1; fi; \
+         if [ -e {UNIT_PATH} ]; then systemctl disable {LABEL}.service || exit 1; fi; \
+         rm -f {UNIT_PATH} {BOOT_UNIT_PATH} {INSTALL_PATH} {SOCKET_PATH} || exit 1; \
          systemctl daemon-reload 2>/dev/null || true"
-    );
-    run_as_admin(&script)
+    )
+}
+
+pub fn uninstall() -> Result<()> {
+    run_as_admin(&uninstall_script())
 }
 
 fn run_as_admin(script: &str) -> Result<()> {
@@ -138,6 +202,67 @@ mod tests {
         assert!(u.contains(&format!("ExecStart={INSTALL_PATH} --uid 1000")));
         assert!(u.contains("Restart=always"));
         assert!(u.contains("WantedBy=multi-user.target"));
+    }
+
+    #[test]
+    fn helper_starts_after_the_boot_block_and_pre_network() {
+        let u = unit(1000);
+        assert!(u.contains("After=network-pre.target dev.veil.killswitch-boot.service\n"), "{u}");
+        assert!(!u.contains("network-online"), "{u}");
+    }
+
+    #[test]
+    fn boot_unit_has_the_designed_text() {
+        let golden = "[Unit]\n\
+Description=Veil kill switch: block after reboot\n\
+DefaultDependencies=no\n\
+Wants=network-pre.target\n\
+Before=network-pre.target shutdown.target\n\
+After=local-fs.target\n\
+Conflicts=shutdown.target\n\
+RequiresMountsFor=/var/lib/veil-helper\n\
+ConditionPathExists=/var/lib/veil-helper/killswitch.json\n\
+\n\
+[Service]\n\
+Type=oneshot\n\
+RemainAfterExit=yes\n\
+ExecStart=/usr/local/libexec/veil-helper --boot-block\n\
+\n\
+[Install]\n\
+WantedBy=sysinit.target\n";
+        assert_eq!(boot_unit(), golden);
+    }
+
+    #[test]
+    fn boot_unit_orders_before_the_network_and_never_stops() {
+        let u = boot_unit();
+        for line in [
+            "Wants=network-pre.target",
+            "Before=network-pre.target shutdown.target",
+            "After=local-fs.target",
+            "ExecStart=/usr/local/libexec/veil-helper --boot-block",
+            "ConditionPathExists=/var/lib/veil-helper/killswitch.json",
+        ] {
+            assert!(u.lines().any(|l| l == line), "missing {line}");
+        }
+        assert!(!u.contains("ExecStop"), "{u}");
+    }
+
+    #[test]
+    fn uninstall_stops_the_helper_then_the_table_then_removes_units() {
+        let s = uninstall_script();
+        let stop = s.find(&format!("systemctl stop {LABEL}.service")).expect("stop");
+        let cache = s.find("rm -f '/var/lib/veil-helper/killswitch.json'").expect("cache");
+        let nft = s.find("-f -").expect("nft");
+        let disable = s.find("systemctl disable").expect("disable");
+        let rm_units = s.find(&format!("rm -f {UNIT_PATH}")).expect("rm units");
+        assert!(stop < cache && cache < nft, "{s}");
+        assert!(nft < disable && disable < rm_units, "{s}");
+        // Both units go, and the table's Off script is what nft gets.
+        assert!(s.contains(BOOT_UNIT_PATH));
+        assert!(s.contains("'table inet veil\ndelete table inet veil\n'"));
+        // Failure aborts: the steps before the removal all exit on error.
+        assert!(s[..rm_units].matches("|| exit 1").count() >= 4, "{s}");
     }
 
     #[test]

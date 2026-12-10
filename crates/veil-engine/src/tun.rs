@@ -28,6 +28,10 @@ use veil_config::ServerConfig;
 
 use crate::engine::Shared;
 
+/// The device name on Linux. The kill switch's rules name it, so it is fixed (it must pass
+/// `killswitch::nft::valid_tun_name_nft`).
+#[cfg(target_os = "linux")]
+pub const LINUX_TUN_NAME: &str = "veil0";
 const TUN_ADDR: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 const TUN_PREFIX: u8 = 15;
 /// What the system resolver is pointed at; every UDP/53 packet is answered anyway.
@@ -485,6 +489,9 @@ impl Tun {
         // A fixed alias: cleanup and veil-rescue.ps1 recognise our adapter by it (and its address).
         #[cfg(windows)]
         let builder = builder.name(veil_sysproxy::TUN_ADAPTER_NAME);
+        // A fixed name, so the kill switch's nftables rules can name the device (see `killswitch::nft`).
+        #[cfg(target_os = "linux")]
+        let builder = builder.name(LINUX_TUN_NAME);
         let dev = builder
             .ipv4(TUN_ADDR, TUN_PREFIX, None)
             .ipv6(TUN_ADDR6, 64)
@@ -623,6 +630,11 @@ impl Tun {
             #[cfg(windows)]
             nrpt,
         })
+    }
+
+    /// The device name the system gave the adapter.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 
     /// True once the packet loop has ended on its own: the tunnel no longer works and

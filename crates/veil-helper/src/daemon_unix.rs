@@ -613,6 +613,15 @@ async fn fetch_github(shared: &Shared, url: &str, name: &str) -> Response {
     Response::Error { message: "too many redirects".into() }
 }
 
+/// Whether the app named in the cache still counts as there. Only a folder that exists with the
+/// bundle missing cancels the boot block; an unreachable folder keeps it (fail closed).
+fn bundle_present(file: &Persisted) -> bool {
+    match file {
+        Persisted::Armed(f) => killswitch::bundle_state(Path::new(&f.bundle)) != killswitch::BundleState::Gone,
+        _ => false,
+    }
+}
+
 /// Start-up, before the helper serves requests: restores the block that the kernel and the cache
 /// call for (see `killswitch::boot_plan`). A cache that cannot be read blocks everything but the
 /// local network and DHCP (fail closed).
@@ -628,7 +637,7 @@ async fn boot_block(shared: &Shared) {
             (Persisted::Corrupt, String::new(), None)
         }
     };
-    let bundle_exists = matches!(&file, Persisted::Armed(f) if Path::new(&f.bundle).exists());
+    let bundle_exists = bundle_present(&file);
     let plan = killswitch::boot_plan(&kernel, &file, bundle_exists);
     let mut s = shared.lock().await;
     s.persist_armed = matches!(file, Persisted::Armed(_)) && plan != BootPlan::Forget;
@@ -641,8 +650,9 @@ async fn boot_block(shared: &Shared) {
             }
         }
         BootPlan::Adopt(servers) => {
-            tracing::info!("kill switch rules from before this helper start: holding them");
-            if let Err(e) = engage(&mut s, Engaged::new(Phase::Held, servers, gateway, Vec::new())).await {
+            let phase = killswitch::adopted_phase(&kernel);
+            tracing::info!("kill switch rules from before this helper start ({}): keeping them", phase.name());
+            if let Err(e) = engage(&mut s, Engaged::new(phase, servers, gateway, Vec::new())).await {
                 tracing::error!("kill switch: cannot adopt the rules: {e:#}");
             }
         }
@@ -860,12 +870,12 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 Ok(p) => p,
                 Err(e) => return Response::Error { message: format!("{e:#}") },
             };
-            if killswitch && !cfg!(target_os = "macos") {
-                tracing::warn!("kill switch requested on a platform without the packet filter");
+            if killswitch && !killswitch::SUPPORTED {
+                tracing::warn!("kill switch requested on a platform without a packet filter");
             }
             // The server is resolved before anything changes; the rules already in place (if any)
             // keep blocking everything else while this runs, so the resolution must not depend on them.
-            let kill = killswitch && cfg!(target_os = "macos");
+            let kill = killswitch && killswitch::SUPPORTED;
             let endpoints = if kill {
                 match endpoints_for(shared, &server).await {
                     Ok(ep) => Some(ep),
@@ -912,7 +922,11 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                     if let Some(endpoints) = endpoints {
                         // Second load: the TUN device joins the rules, and root's own traffic passes
                         // (Session). The Boot rules stay in force until this one is loaded.
-                        let tun = tokio::task::spawn_blocking(killswitch::current_tun).await.ok().flatten();
+                        let engine_tun = s.engine.as_ref().and_then(Engine::tun_name).unwrap_or_default();
+                        let tun = tokio::task::spawn_blocking(move || killswitch::current_tun(&engine_tun))
+                            .await
+                            .ok()
+                            .flatten();
                         let Some(tun) = tun else {
                             // Without the TUN device in the rules the session cannot reach the
                             // internet: stop it, keep the block (fail closed).
@@ -1000,14 +1014,71 @@ async fn serve(mut conn: UnixStream, allowed_uid: u32, shared: Shared) -> Result
     Ok(())
 }
 
-#[tokio::main]
-pub async fn main() -> Result<()> {
+fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_ansi(false)
         // launchd keeps stderr in /var/log/dev.veil.helper.log.
         .with_writer(std::io::stderr)
         .init();
+}
+
+/// The helper's entry point. `--boot-block` restores the boot block before any async runtime starts
+/// (Linux runs it once at boot, before the network, from dev.veil.killswitch-boot.service). Otherwise
+/// the helper serves requests.
+pub fn main() -> Result<()> {
+    if std::env::args().any(|a| a == "--boot-block") {
+        return boot_block_main();
+    }
+    serve_main()
+}
+
+/// `--boot-block`: no runtime and no socket. Fails only when no block at all could be loaded.
+fn boot_block_main() -> Result<()> {
+    init_tracing();
+    if !killswitch::kernel_anchor().trim().is_empty() {
+        tracing::info!("kill switch rules are already in the kernel: nothing to restore");
+        return Ok(());
+    }
+    let file = killswitch::read_persist();
+    match killswitch::boot_plan("", &file, bundle_present(&file)) {
+        BootPlan::Nothing | BootPlan::Adopt(_) => Ok(()),
+        BootPlan::Forget => {
+            tracing::warn!("the app named in killswitch.json is gone: block after reboot is removed");
+            if let Err(e) = killswitch::remove_persist() {
+                tracing::error!("{e:#}");
+            }
+            Ok(())
+        }
+        BootPlan::Boot(servers) => {
+            let gateway = killswitch::current_gateway();
+            tracing::info!("block after reboot: {} saved server address(es)", servers.len());
+            match load_boot(servers.clone(), gateway) {
+                Ok(()) => Ok(()),
+                // The saved servers failed to load: the full block without a server still holds (fail closed).
+                Err(e) if !servers.is_empty() => {
+                    tracing::error!("kill switch: the saved servers failed to load ({e:#}); no server is allowed");
+                    load_boot(Vec::new(), gateway)
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+/// Loads the Boot rules for `servers`. At boot nothing is open yet, so no states need flushing.
+fn load_boot(servers: Vec<(IpAddr, u16)>, gateway: Option<Ipv4Addr>) -> Result<()> {
+    let next = Engaged::new(Phase::Boot, servers, gateway, Vec::new());
+    let action = killswitch::state_action(None, &next.allowed());
+    match killswitch::apply(None, next, &action).error {
+        Some(e) => Err(e).context("cannot apply the boot block"),
+        None => Ok(()),
+    }
+}
+
+#[tokio::main]
+async fn serve_main() -> Result<()> {
+    init_tracing();
     let args: Vec<String> = std::env::args().collect();
     let allowed_uid: u32 = args
         .iter()
