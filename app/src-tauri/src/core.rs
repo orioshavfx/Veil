@@ -13,7 +13,7 @@ use veil_config::{PRESETS, RoutingRule, Subscription, SubscriptionUsage, geodata
 use veil_engine::rules::Rules;
 use veil_engine::{Engine, EngineConfig};
 
-/// `Tun` (through the privileged helper) exists on macOS only; Windows runs TUN inside the app.
+/// `Tun` (through the privileged helper) exists on macOS and Linux; Windows runs TUN inside the app.
 #[cfg_attr(windows, allow(dead_code))]
 enum Conn {
     Proxy { engine: Box<Engine>, sysproxy: bool },
@@ -80,7 +80,7 @@ pub struct UiState {
     connected: bool,
     /// Disconnected, but the TUN stays on standby and blocks VPN traffic (kill switch).
     standby: bool,
-    /// The kill switch setting, and whether this platform offers it (macOS TUN).
+    /// The kill switch setting, and whether this platform offers it (macOS and Linux TUN).
     kill_switch: bool,
     standby_available: bool,
     /// Settings → Updates: check GitHub for a new version at startup (macOS).
@@ -88,9 +88,9 @@ pub struct UiState {
     auto_connect: bool,
     launch_at_login: bool,
     autostart_available: bool,
-    /// Kill switch (macOS): keep the block when quitting.
+    /// Kill switch (macOS and Linux): keep the block when quitting.
     keep_block_on_quit: bool,
-    /// Kill switch (macOS): the boot block is armed. It forces `launch_at_login` on.
+    /// Kill switch (macOS and Linux): the boot block is armed. It forces `launch_at_login` on.
     block_after_reboot: bool,
     /// macOS: updates download through the helper from GitHub, not through the VPN.
     updates_direct: bool,
@@ -618,7 +618,11 @@ impl Core {
         }
         // Changed while a TUN tunnel runs: its pf rules were set (or not) at its start, so it
         // has to start again. The new Start sets or clears the rules.
-        if was_on != on && matches!(self.conn, Some(Conn::Tun)) && !self.standby && cfg!(target_os = "macos") {
+        if was_on != on
+            && matches!(self.conn, Some(Conn::Tun))
+            && !self.standby
+            && cfg!(any(target_os = "macos", target_os = "linux"))
+        {
             if on {
                 // Enabling: the new Start sets the rules in place of the running tunnel's, with no gap.
                 return self.replace_tun_session().await;
@@ -675,7 +679,7 @@ impl Core {
     /// has answered; a failed "off" keeps the setting on, because the boot block would stay.
     pub async fn set_block_after_reboot(&mut self, on: bool) -> Result<()> {
         if !BOOT_BLOCK_AVAILABLE {
-            bail!("Block after reboot is available on macOS only.");
+            bail!("Block after reboot is available on macOS and Linux only.");
         }
         if !on {
             persist_boot_block(false, None)
@@ -710,7 +714,7 @@ impl Core {
     pub async fn set_updates_direct(&mut self, on: bool) -> Result<()> {
         if on {
             if !BOOT_BLOCK_AVAILABLE {
-                bail!("Direct updates are available on macOS only.");
+                bail!("Direct updates are available on macOS and Linux only.");
             }
             send_github_direct(true)
                 .await
@@ -756,8 +760,8 @@ impl Core {
         if matches!(self.conn, Some(Conn::Tun)) && self.kill_switch_enforced() {
             return self.replace_tun_session().await;
         }
-        // Not enforced (kill switch off, a Proxy session, or Linux): the normal restart. A Stop
-        // lifts pf rules only where the kill switch is off (lift path L1).
+        // Not enforced (kill switch off, or a Proxy session): the normal restart. A Stop lifts
+        // the rules only where the kill switch is off (lift path L1).
         self.disconnect().await;
         self.connect().await
     }
@@ -1071,10 +1075,10 @@ impl Core {
         self.kill_switch_enforced() && !self.is_connected()
     }
 
-    /// The kill switch is enforced by pf rules that survive the app and helper dying. Only
-    /// macOS has them, and only in TUN mode with the setting on.
+    /// The kill switch is enforced by packet filter rules (pf on macOS, nftables on Linux) that
+    /// survive the app and helper dying. Only in TUN mode with the setting on.
     fn kill_switch_enforced(&self) -> bool {
-        cfg!(target_os = "macos") && self.standby_allowed()
+        cfg!(any(target_os = "macos", target_os = "linux")) && self.standby_allowed()
     }
 
     /// The user's "Disconnect" (button, tray, panel). With the kill switch on in TUN mode the
@@ -1123,8 +1127,8 @@ impl Core {
     /// - `quit` (path Q, an explicit quit with "keep block on quit" off);
     /// - `set_kill_switch(false)` (L1), `settings_changed` (L3), `connect_inner` restart and
     ///   `turn_off` stop (L5): all three only when standby is not allowed, i.e. the kill switch is off;
-    /// - `reconnect_if_connected`, `standby_lost` (Linux): not on macOS with the kill switch on,
-    ///   where `replace_tun_session` and `start_in_standby` are used instead.
+    /// - `reconnect_if_connected`, `standby_lost`: only where the kill switch is not enforced
+    ///   (macOS and Linux alike); with it on, `replace_tun_session` and `start_in_standby` are used.
     pub async fn disconnect(&mut self) {
         if self.conn.is_some() {
             tracing::info!("disconnecting");
@@ -1190,9 +1194,10 @@ impl Core {
         if self.standby_token() != Some(token) {
             return false;
         }
-        // On macOS the kill switch is pf rules in the kernel, and they outlive the helper's
-        // standby. Nothing is lifted here: a new standby (Start) replaces the rules in one step.
-        // The block is reported as held only once that Start has succeeded.
+        // The kill switch is kernel rules (pf on macOS, nftables on Linux), and they outlive the
+        // helper's standby. Nothing is lifted here: a new standby (Start) replaces the rules in one
+        // step. The block is reported as held only once that Start has succeeded. Linux takes this
+        // path too.
         if self.kill_switch_enforced() {
             tracing::error!("the helper no longer holds the standby: blocking again");
             self.drop_tun_locally();
@@ -1203,8 +1208,8 @@ impl Core {
                 self.prefix_last_error("The VPN connection stopped.");
             }
         } else {
-            // Linux, or the kill switch off: the standby is the whole kill switch, so Stop ends it
-            // (lift path L3-linux; with the kill switch off, L1).
+            // Kill switch off: the standby is not a block, so Stop ends it (lift path L3; with the
+            // kill switch off, L1).
             tracing::error!("the helper no longer holds the standby: stopping TUN");
             self.disconnect().await;
             self.last_error = Some(STANDBY_LOST_MSG.into());
@@ -1683,9 +1688,9 @@ fn helper_binary() -> Result<PathBuf> {
     bail!("veil-helper not found next to {}", exe.display())
 }
 
-/// The kill switch options (boot block, keep block on quit, GitHub exception) use pf rules and
-/// helper requests that exist on macOS only.
-const BOOT_BLOCK_AVAILABLE: bool = cfg!(target_os = "macos");
+/// The kill switch options (boot block, keep block on quit, GitHub exception) use the helper's
+/// packet filter rules and requests: pf on macOS, nftables on Linux.
+const BOOT_BLOCK_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// The helper's answer as a result. An `Error` answer is shown as the helper's text; an older
 /// helper that does not know a request gets the "reinstall" advice (`error_text`). Nothing falls
@@ -1705,6 +1710,9 @@ async fn release_kill_switch() -> Result<()> {
 
 /// Arms (`armed`, with the server whose addresses the boot block caches) or disarms the helper's
 /// boot block. Arming names the app bundle, which the helper checks at boot.
+///
+/// The cache path is not sent: the helper picks the platform's path (`killswitch.json` under its
+/// own state folder on each OS), so this request is the same on macOS and Linux.
 async fn persist_boot_block(armed: bool, server: Option<veil_config::ServerConfig>) -> Result<()> {
     let bundle = if armed { Some(app_bundle()?) } else { None };
     tokio::task::spawn_blocking(move || {
@@ -1764,6 +1772,7 @@ pub fn fetch_github(url: &str, name: &str) -> Result<Vec<u8>> {
 /// The app bundle (`Veil.app`) that `exe` runs from: `<bundle>/Contents/MacOS/<exe>`. None for a
 /// copy outside a bundle, and for one that macOS runs from a randomized read-only location (App
 /// Translocation): its path would not exist at boot.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn bundle_of(exe: &Path) -> Option<&Path> {
     if exe.components().any(|c| c.as_os_str() == "AppTranslocation") {
         return None;
@@ -1773,7 +1782,8 @@ fn bundle_of(exe: &Path) -> Option<&Path> {
     contents.parent().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
 }
 
-/// The bundle path of this copy, for the boot block.
+/// The bundle path of this copy, for the boot block (macOS: the `.app` bundle).
+#[cfg(not(target_os = "linux"))]
 fn app_bundle() -> Result<String> {
     let exe = std::env::current_exe().context("cannot find Veil's own path")?;
     let bundle = bundle_of(&exe).context(
@@ -1782,11 +1792,34 @@ fn app_bundle() -> Result<String> {
     bundle.to_str().map(str::to_string).context("the app bundle path is not valid text")
 }
 
+/// The app path of this copy, for the boot block (Linux).
+#[cfg(target_os = "linux")]
+fn app_bundle() -> Result<String> {
+    let exe = std::env::current_exe().context("cannot find Veil's own path")?;
+    let appimage = std::env::var("APPIMAGE").ok();
+    linux_app_path(appimage.as_deref(), &exe)
+}
+
+/// Linux: the path the boot block names. `$APPIMAGE` is the AppImage file itself, set by its
+/// runtime, and is used when it is set; otherwise the running binary. The AppImage's own mount
+/// (`/tmp/.mount_*`) is gone after every boot, so a path under it is refused, never sent.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_app_path(appimage: Option<&str>, exe: &Path) -> Result<String> {
+    let path = appimage.filter(|p| !p.is_empty()).map(Path::new).unwrap_or(exe);
+    let text = path.to_str().context("the app path is not valid text")?;
+    if text.starts_with("/tmp/.mount_") {
+        bail!(
+            "Block after reboot needs Veil run from its AppImage file or an installed copy: open the AppImage itself and try again"
+        );
+    }
+    Ok(text.to_string())
+}
+
 #[cfg(test)]
 mod kill_switch_option_tests {
     use std::path::Path;
 
-    use super::{bundle_of, helper_answer};
+    use super::{bundle_of, helper_answer, linux_app_path};
 
     #[test]
     fn helper_error_answers_become_errors_with_the_helper_text() {
@@ -1812,6 +1845,26 @@ mod kill_switch_option_tests {
         assert_eq!(bundle_of(Path::new("/x/Veil/Contents/MacOS/veil-app")), None);
         let translocated = Path::new("/private/var/folders/x/T/AppTranslocation/ABC/d/Veil.app/Contents/MacOS/veil-app");
         assert_eq!(bundle_of(translocated), None);
+    }
+
+    #[test]
+    fn linux_boot_block_names_the_appimage_file_never_its_mount() {
+        let exe = Path::new("/usr/bin/veil-app");
+        // The AppImage runtime sets APPIMAGE to the file; the mounted copy is never named.
+        assert_eq!(
+            linux_app_path(
+                Some("/home/me/Apps/Veil.AppImage"),
+                Path::new("/tmp/.mount_VeilAbC/usr/bin/veil-app"),
+            )
+            .unwrap(),
+            "/home/me/Apps/Veil.AppImage"
+        );
+        // Not an AppImage: the running binary.
+        assert_eq!(linux_app_path(None, exe).unwrap(), "/usr/bin/veil-app");
+        assert_eq!(linux_app_path(Some(""), exe).unwrap(), "/usr/bin/veil-app");
+        // Run from a mount with no APPIMAGE: refused, so no path that is gone at boot is sent.
+        assert!(linux_app_path(None, Path::new("/tmp/.mount_VeilAbC/usr/bin/veil-app")).is_err());
+        assert!(linux_app_path(Some("/tmp/.mount_VeilAbC/Veil.AppImage"), exe).is_err());
     }
 
     #[test]
