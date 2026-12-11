@@ -792,6 +792,17 @@ async fn reconnect(shared: &Shared, server: ServerConfig) -> Response {
 /// Once, `SETTLE_AFTER` after a start from Boot: the saved addresses were never checked against
 /// DNS. Resolves the name again. If the tunnel is stalled and the answer is fresh, dials it;
 /// otherwise only the source becomes fresh. Cancelled by `stop`.
+/// Whether the settle step must dial the fresh addresses. The saved list may be stale, and at the
+/// settle time the engine cannot yet tell whether it works (a stall takes 45 s to show), so a
+/// different fresh answer is dialled at once, as is any stall. Same list and no stall: nothing.
+fn settle_needs_repin(in_use: &[(IpAddr, u16)], fresh: &[(IpAddr, u16)], stalled: bool) -> bool {
+    let mut a = in_use.to_vec();
+    let mut b = fresh.to_vec();
+    a.sort();
+    b.sort();
+    stalled || a != b
+}
+
 async fn settle_after_boot(shared: Shared, server: ServerConfig) {
     tokio::time::sleep(SETTLE_AFTER).await;
     let resolved = match endpoints_for(&shared, &server).await {
@@ -804,13 +815,13 @@ async fn settle_after_boot(shared: Shared, server: ServerConfig) {
     if !matches!(resolved.source, Source::Fresh) {
         return;
     }
-    let stalled = {
+    let (in_use, stalled) = {
         let s = shared.lock().await;
         let Some(engine) = s.engine.as_ref() else { return };
-        engine.health().stalled
+        (s.endpoints.clone(), engine.health().stalled)
     };
-    if stalled {
-        tracing::warn!("tunnel stalled on the saved addresses: dialling the fresh ones");
+    if settle_needs_repin(&in_use, &resolved.list, stalled) {
+        tracing::warn!("after boot: dialling the fresh addresses {:?} instead of {in_use:?}", resolved.list);
         if let Err(e) = repin(&shared, &server, &resolved).await {
             tracing::warn!("re-pinning after boot: {e:#}");
         }
@@ -1292,6 +1303,18 @@ mod tests {
         let c = cache("vpn.example", 443, &["203.0.113.7"]);
         assert!(choose_endpoints(Ok(Vec::new()), Some(&c), "vpn.example", 443).is_err());
         assert!(choose_endpoints(Ok(Vec::new()), None, "vpn.example", 443).is_err());
+    }
+
+    #[test]
+    fn settle_repins_only_when_the_answer_changed_or_stalled() {
+        let a = (ip("203.0.113.7"), 443);
+        let b = (ip("203.0.113.8"), 443);
+        // Same addresses in another order: nothing to do.
+        assert!(!settle_needs_repin(&[a, b], &[b, a], false));
+        // A different fresh answer is dialled at once, even before any stall shows.
+        assert!(settle_needs_repin(&[a], &[b], false));
+        // A stall repins even when the answer is the same.
+        assert!(settle_needs_repin(&[a], &[a], true));
     }
 
     #[test]
