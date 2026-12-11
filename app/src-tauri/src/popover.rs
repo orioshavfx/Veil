@@ -239,11 +239,14 @@ pub async fn popover_state(core: CoreState<'_>) -> Result<PopoverState, String> 
 /// answers, so a click on Connect does not wait for a slow server.
 #[tauri::command]
 pub async fn ping_servers(app: AppHandle, core: CoreState<'_>, ids: Vec<Uuid>) -> Result<(), String> {
-    let targets = core.lock().await.ping_targets(&ids);
+    let (targets, selected) = {
+        let c = core.lock().await;
+        (c.ping_targets(&ids), c.selected_id())
+    };
     if targets.is_empty() {
         return Ok(());
     }
-    let results = crate::core::measure(targets).await.map_err(|e| format!("{e:#}"))?;
+    let results = crate::core::measure(targets, selected).await.map_err(|e| format!("{e:#}"))?;
     core.lock().await.set_latencies(results);
     let _ = app.emit("state-changed", ());
     Ok(())

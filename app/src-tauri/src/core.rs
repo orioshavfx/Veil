@@ -1427,7 +1427,7 @@ impl Core {
     /// neither fakes TCP handshakes nor detours UDP through its tunnel.
     pub async fn ping_all(&mut self) -> Result<()> {
         let targets = self.state.profiles.iter().map(|p| (p.id, p.server.clone())).collect();
-        let results = measure(targets).await?;
+        let results = measure(targets, self.state.selected).await?;
         self.set_latencies(results);
         self.save()
     }
@@ -1435,6 +1435,11 @@ impl Core {
     /// The servers among `ids` to measure with [`measure`], without holding the lock.
     pub fn ping_targets(&self, ids: &[Uuid]) -> Vec<(Uuid, veil_config::ServerConfig)> {
         self.state.profiles.iter().filter(|p| ids.contains(&p.id)).map(|p| (p.id, p.server.clone())).collect()
+    }
+
+    /// The selected profile (the connected one while a tunnel runs), for [`measure`].
+    pub fn selected_id(&self) -> Option<Uuid> {
+        self.state.selected
     }
 
     /// Stores what [`measure`] found (in memory; saved with the next change of settings).
@@ -1449,14 +1454,34 @@ impl Core {
 }
 
 /// One round trip to each server, all at once (`None`: no answer).
-pub async fn measure(targets: Vec<(Uuid, veil_config::ServerConfig)>) -> Result<Vec<(Uuid, Option<Duration>)>> {
+///
+/// While the kill switch holds (the helper's `block` is not "off"), this process may not resolve
+/// names: pf lets only root reach DNS. So only the `selected` server is measured, through the
+/// addresses the helper lets through; the others are skipped and keep their last value.
+pub async fn measure(
+    targets: Vec<(Uuid, veil_config::ServerConfig)>,
+    selected: Option<Uuid>,
+) -> Result<Vec<(Uuid, Option<Duration>)>> {
+    let status = tokio::task::spawn_blocking(veil_helper::status).await?.ok();
+    let guarded = status.as_ref().and_then(|s| s.block.as_deref()).is_some_and(|b| b != "off");
+    let fixed: Vec<std::net::SocketAddr> = status
+        .map(|s| s.endpoints.iter().filter_map(|e| e.parse().ok()).collect())
+        .unwrap_or_default();
     let pin = tokio::task::spawn_blocking(|| veil_engine::tun::physical_bypass().map(|(_, b)| b))
         .await?
         .ok();
     let mut set = tokio::task::JoinSet::new();
     for (id, server) in targets {
+        let known = if guarded {
+            if Some(id) != selected || fixed.is_empty() {
+                continue;
+            }
+            Some(fixed.clone())
+        } else {
+            None
+        };
         let pin = pin.clone();
-        set.spawn(async move { (id, ping(&server, pin).await) });
+        set.spawn(async move { (id, ping(&server, pin, known).await) });
     }
     let mut out = Vec::new();
     while let Some(r) = set.join_next().await {
@@ -1469,20 +1494,33 @@ pub async fn measure(targets: Vec<(Uuid, veil_config::ServerConfig)>) -> Result<
 
 /// One round trip to a server: the TCP handshake, or for Hysteria (UDP only)
 /// the QUIC-measured RTT of an authenticated connection. DNS time is excluded.
-async fn ping(server: &veil_config::ServerConfig, pin: Option<veil_proto::dial::Bypass>) -> Option<Duration> {
+/// `known`: the server's addresses from the helper, used instead of a DNS lookup (see [`measure`]).
+async fn ping(
+    server: &veil_config::ServerConfig,
+    pin: Option<veil_proto::dial::Bypass>,
+    known: Option<Vec<std::net::SocketAddr>>,
+) -> Option<Duration> {
     // A server on this Mac is unreachable through the physical interface.
     let local = server.address.eq_ignore_ascii_case("localhost")
         || server.address.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
     let pin = if local { None } else { pin };
     if let veil_config::Protocol::Hysteria2 { .. } = server.protocol {
         let mut client = veil_proto::hysteria::HysteriaClient::new(server).ok()?;
-        if let Some(pin) = pin {
+        if let Some(pin) = pin.clone() {
             client = client.pinned(pin);
+        }
+        if let Some(addrs) = known.clone() {
+            client = client.with_fixed(addrs);
         }
         return tokio::time::timeout(Duration::from_secs(5), client.probe()).await.ok()?.ok();
     }
-    let addr = veil_proto::Address::from_host(&server.address, server.port);
-    let ips = veil_proto::dial::resolve_with(&addr, pin.as_ref()).await.ok()?;
+    let ips = match known {
+        Some(addrs) => addrs,
+        None => {
+            let addr = veil_proto::Address::from_host(&server.address, server.port);
+            veil_proto::dial::resolve_with(&addr, pin.as_ref()).await.ok()?
+        }
+    };
     let target = veil_proto::Address::Socket(*ips.first()?);
     let start = Instant::now();
     let connect = veil_proto::dial::tcp_connect_with(&target, pin.as_ref());
