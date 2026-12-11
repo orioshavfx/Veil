@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.0-alpha.5
+
+### Fixed
+
+- Kill switch on: the server's latency showed "no response" even with the internet working. The ping
+  could not resolve the server's name (only the helper may reach DNS while the block holds). Now the
+  connected server is measured through the addresses the helper lets through; other servers keep their
+  last value until the kill switch is off.
+
 ## 2.0.0-alpha.4
 
 ### Fixed
