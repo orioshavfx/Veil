@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.0-alpha.4
+
+### Fixed
+
+- Settings → Startup: "Hide the Dock icon" was refused by the app ("not allowed by ACL"). It works now.
+- Kill switch (macOS): after a start from boot, or after the server name failed to resolve, Veil now
+  resolves the name again every 30 seconds and switches to the fresh address as soon as it answers.
+  Before, a stale saved address could keep the block on everything until the block was turned off.
+
 ## 2.0.0-alpha.3
 
 ### Fixed
