@@ -93,6 +93,9 @@ struct Resolved {
 /// Seconds after a start from Boot before the name is resolved again (open question 3).
 const SETTLE_AFTER: Duration = Duration::from_secs(10);
 
+/// While the addresses in use are not fresh, the server's name is resolved again this often.
+const RETRY_EVERY: Duration = Duration::from_secs(30);
+
 /// The endpoints for `fresh` (the name's usable addresses, or why they could not be had) and the
 /// cache of the last usable answer. Pure: the caller records the result. Fresh addresses win.
 /// When resolution fails, the cache serves only for the same host and port, and the failure is
@@ -779,6 +782,10 @@ async fn reconnect(shared: &Shared, server: ServerConfig) -> Response {
     {
         tracing::warn!("block after reboot: cannot update killswitch.json: {e:#}");
     }
+    if let Some(delay) = retry_delay(&resolved.source) {
+        let mut s = shared.lock().await;
+        watch_resolution(&mut s, shared, server.clone(), delay);
+    }
     Response::Reconnected {
         endpoints: resolved.list.iter().map(|(ip, port)| SocketAddr::new(*ip, *port).to_string()).collect(),
         cached: matches!(resolved.source, Source::Cached { .. }),
@@ -789,10 +796,7 @@ async fn reconnect(shared: &Shared, server: ServerConfig) -> Response {
     }
 }
 
-/// Once, `SETTLE_AFTER` after a start from Boot: the saved addresses were never checked against
-/// DNS. Resolves the name again. If the tunnel is stalled and the answer is fresh, dials it;
-/// otherwise only the source becomes fresh. Cancelled by `stop`.
-/// Whether the settle step must dial the fresh addresses. The saved list may be stale, and at the
+/// Whether the re-resolution must dial the fresh addresses. The saved list may be stale, and at the
 /// settle time the engine cannot yet tell whether it works (a stall takes 45 s to show), so a
 /// different fresh answer is dialled at once, as is any stall. Same list and no stall: nothing.
 fn settle_needs_repin(in_use: &[(IpAddr, u16)], fresh: &[(IpAddr, u16)], stalled: bool) -> bool {
@@ -803,35 +807,68 @@ fn settle_needs_repin(in_use: &[(IpAddr, u16)], fresh: &[(IpAddr, u16)], stalled
     stalled || a != b
 }
 
-async fn settle_after_boot(shared: Shared, server: ServerConfig) {
-    tokio::time::sleep(SETTLE_AFTER).await;
-    let resolved = match endpoints_for(&shared, &server).await {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!("re-resolving {} after boot: {e:#}", server.address);
+/// Re-resolves the server's name while the addresses in use are not fresh (saved from Boot, or taken
+/// from the cache because DNS failed), every `RETRY_EVERY`, the first time `first_delay` after the
+/// call. Once the answer is fresh, the addresses are replaced if they differ or the tunnel is stalled
+/// (see `settle_needs_repin`); otherwise only the source becomes fresh. Ends when the engine stops.
+/// Cancelled by `stop` (see `watch_resolution`).
+async fn retry_resolve(shared: Shared, server: ServerConfig, first_delay: Duration) {
+    let mut wait = first_delay;
+    loop {
+        tokio::time::sleep(wait).await;
+        wait = RETRY_EVERY;
+        if shared.lock().await.engine.is_none() {
             return;
         }
-    };
-    if !matches!(resolved.source, Source::Fresh) {
-        return;
-    }
-    let (in_use, stalled) = {
-        let s = shared.lock().await;
-        let Some(engine) = s.engine.as_ref() else { return };
-        (s.endpoints.clone(), engine.health().stalled)
-    };
-    if settle_needs_repin(&in_use, &resolved.list, stalled) {
-        tracing::warn!("after boot: dialling the fresh addresses {:?} instead of {in_use:?}", resolved.list);
-        if let Err(e) = repin(&shared, &server, &resolved).await {
-            tracing::warn!("re-pinning after boot: {e:#}");
+        let resolved = match endpoints_for(&shared, &server).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("re-resolving {}: {e:#}; retrying in {}s", server.address, RETRY_EVERY.as_secs());
+                continue;
+            }
+        };
+        if !matches!(resolved.source, Source::Fresh) {
+            tracing::info!("re-resolving {}: still not fresh; retrying in {}s", server.address, RETRY_EVERY.as_secs());
+            continue;
+        }
+        let (in_use, stalled) = {
+            let s = shared.lock().await;
+            let Some(engine) = s.engine.as_ref() else { return };
+            (s.endpoints.clone(), engine.health().stalled)
+        };
+        if settle_needs_repin(&in_use, &resolved.list, stalled) {
+            tracing::warn!("re-resolved {}: dialling the fresh addresses {:?} instead of {in_use:?}", server.address, resolved.list);
+            if let Err(e) = repin(&shared, &server, &resolved).await {
+                tracing::warn!("re-pinning {}: {e:#}; retrying in {}s", server.address, RETRY_EVERY.as_secs());
+                continue;
+            }
+            return;
+        }
+        let mut s = shared.lock().await;
+        if s.engine.is_some() {
+            s.endpoints_source = Source::Fresh;
+            s.resolve_error = None;
         }
         return;
     }
-    let mut s = shared.lock().await;
-    if s.engine.is_some() {
-        s.endpoints_source = Source::Fresh;
-        s.resolve_error = None;
+}
+
+/// How long after a start the re-resolution waits first: from Boot at once (the network may not be up
+/// yet, so the first try is short), from the cache after a full interval. Fresh needs no retry.
+fn retry_delay(source: &Source) -> Option<Duration> {
+    match source {
+        Source::Fresh => None,
+        Source::Saved => Some(SETTLE_AFTER),
+        Source::Cached { .. } => Some(RETRY_EVERY),
     }
+}
+
+/// Starts the re-resolution, replacing any running one (`State.settle`).
+fn watch_resolution(s: &mut State, shared: &Shared, server: ServerConfig, first_delay: Duration) {
+    if let Some(t) = s.settle.take() {
+        t.abort();
+    }
+    s.settle = Some(tokio::spawn(retry_resolve(shared.clone(), server, first_delay)));
 }
 
 async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Response {
@@ -905,6 +942,7 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 return Response::Error { message: format!("{e:#}") };
             }
             let new_server = server.is_some();
+            let watched = server.as_deref().cloned();
             if let Some(server) = server {
                 // With the block on, the engine dials every resolved address and keeps the host name.
                 let result = match &endpoints {
@@ -931,6 +969,9 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                     && let Err(e) = killswitch::refresh_persist(&ep.list)
                 {
                     tracing::warn!("block after reboot: cannot update killswitch.json: {e:#}");
+                }
+                if let (Some(delay), Some(sv)) = (retry_delay(&ep.source), watched) {
+                    watch_resolution(&mut s, shared, sv, delay);
                 }
             }
             Response::Ok
@@ -1118,8 +1159,8 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                             return Response::Error { message: format!("kill switch: {e:#}") };
                         }
                         remember_endpoints(&mut s, &endpoints);
-                        if matches!(endpoints.source, Source::Saved) {
-                            s.settle = Some(tokio::spawn(settle_after_boot(shared.clone(), server.clone())));
+                        if let Some(delay) = retry_delay(&endpoints.source) {
+                            watch_resolution(&mut s, shared, server.clone(), delay);
                         }
                         if matches!(endpoints.source, Source::Fresh)
                             && let Err(e) = killswitch::refresh_persist(&endpoints.list)
@@ -1303,6 +1344,13 @@ mod tests {
         let c = cache("vpn.example", 443, &["203.0.113.7"]);
         assert!(choose_endpoints(Ok(Vec::new()), Some(&c), "vpn.example", 443).is_err());
         assert!(choose_endpoints(Ok(Vec::new()), None, "vpn.example", 443).is_err());
+    }
+
+    #[test]
+    fn retry_waits_only_while_the_addresses_are_not_fresh() {
+        assert_eq!(retry_delay(&Source::Fresh), None);
+        assert_eq!(retry_delay(&Source::Saved), Some(SETTLE_AFTER));
+        assert_eq!(retry_delay(&Source::Cached { error: String::new() }), Some(RETRY_EVERY));
     }
 
     #[test]
