@@ -5981,6 +5981,7 @@ dependencies = [
  "veil-config",
  "veil-engine",
  "veil-sysproxy",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

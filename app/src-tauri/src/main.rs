@@ -195,7 +195,7 @@ async fn set_updates_direct(core: CoreState<'_>, enabled: bool) -> Result<(), St
 
 /// The kill switch is on but no session holds the block: tries to establish it again (a Start on
 /// standby). A failure stays in the core's last error; nothing is lifted here.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 async fn retry_block(handle: &AppHandle) {
     {
         let core = handle.state::<Mutex<Core>>();
@@ -891,11 +891,11 @@ fn main() {
                 });
             }
 
-            // Helper watch (macOS & Linux TUN): watches both standby (kill switch) and active TUN
-            // sessions. A helper that restarted or a TUN loop that died leaves either no
+            // Helper watch (macOS, Linux and Windows TUN): watches both standby (kill switch) and
+            // active TUN sessions. A helper that restarted or a TUN loop that died leaves either no
             // network or no protection; never keep showing "Connected" or "Standby".
             // The helper is queried without the core lock, and the loop ends when quitting.
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {

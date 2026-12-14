@@ -15,7 +15,8 @@ use veil_engine::{Engine, EngineConfig};
 
 use crate::plan::{Session, Step, UserEvent, cached_notice, decide_auto_reconnect, plan, session_of};
 
-/// `Tun` (through the privileged helper) exists on macOS and Linux; Windows runs TUN inside the app.
+/// `Tun` is the TUN session in the privileged helper (macOS, Linux and Windows); `Proxy` is the
+/// in-app engine (Proxy mode).
 #[cfg_attr(windows, allow(dead_code))]
 enum Conn {
     Proxy { engine: Box<Engine>, sysproxy: bool },
@@ -50,12 +51,6 @@ pub struct Core {
     last_auto_reconnect: Option<Instant>,
     /// Set after the app started an elevated copy of itself and should now quit.
     relaunch: bool,
-    /// Started by `--connect-tun`: never ask for elevation again (no UAC loops).
-    no_relaunch: bool,
-    /// An elevated copy has been started and this one is on its way out: a second
-    /// `connect` (double click, tray menu) must not show another UAC prompt.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    elevated_started: bool,
 }
 
 #[derive(Serialize)]
@@ -117,7 +112,7 @@ pub struct UiState {
     port: u16,
     /// `macos` or `windows`, for platform-specific texts in the UI.
     platform: &'static str,
-    /// TUN mode: macOS (privileged helper) and Windows (elevated app + wintun.dll).
+    /// TUN mode: macOS and Linux (privileged helper) and Windows (helper service + wintun.dll).
     tun_available: bool,
 }
 
@@ -222,8 +217,6 @@ impl Core {
             auto_reconnect_done: false,
             last_auto_reconnect: None,
             relaunch: false,
-            no_relaunch: false,
-            elevated_started: false,
         })
     }
 
@@ -302,10 +295,8 @@ impl Core {
         std::mem::take(&mut self.relaunch)
     }
 
-    /// Connect right after an elevated start (`--connect-tun`): TUN only if the saved
-    /// mode is TUN, and never asks for elevation again.
+    /// Connect right after a start with `--connect-tun`: TUN only if the saved mode is TUN.
     pub async fn connect_after_elevation(&mut self) -> Result<()> {
-        self.no_relaunch = true;
         if self.state.settings.mode != ConnectionMode::Tun || self.conn.is_some() {
             return Ok(());
         }
@@ -866,9 +857,6 @@ impl Core {
     }
 
     async fn connect_inner(&mut self) -> Result<()> {
-        if self.elevated_started {
-            return Ok(());
-        }
         let profile = self.state.selected_profile().context("add a server first")?.clone();
         let routing = self.state.settings.routing();
         geodata::ensure_available(&routing, self.store.dir())?;
@@ -927,37 +915,29 @@ impl Core {
                 if !TUN_AVAILABLE {
                     bail!("TUN mode is not available on this system yet; switch to Proxy mode");
                 }
-                // Windows: the engine runs inside this (elevated) process. The system proxy
-                // stays off in TUN mode, as on macOS.
+                // Windows: the TUN runs in the helper service, as on the other systems; this
+                // process never starts a TUN engine. The system proxy stays off in TUN mode.
                 #[cfg(windows)]
                 {
-                    use veil_engine::tun::{TunOptions, TunRoutes};
-                    // Check first, so nobody sees a UAC prompt for a setup that cannot work.
+                    // Before any prompt: a setup that cannot work must not ask for administrator rights.
                     win::check_wintun()?;
-                    if !win::is_elevated() {
-                        if self.no_relaunch {
-                            bail!("TUN mode needs administrator rights; start Veil as administrator");
-                        }
-                        // The UAC prompt blocks until answered: keep it off the async workers.
-                        tokio::task::spawn_blocking(win::relaunch_elevated).await??;
-                        self.relaunch = true;
-                        self.elevated_started = true;
-                        return Ok(());
-                    }
-                    let engine = Engine::start(EngineConfig {
-                        listen: SocketAddr::from(([127, 0, 0, 1], port)),
-                        server: profile.server,
+                    let helper = helper_binary()?;
+                    // One administrator prompt when the helper is missing or is not the one this
+                    // app ships. A declined prompt ends the connect here, before anything starts.
+                    tokio::task::spawn_blocking(move || win::ensure_helper(&helper)).await??;
+                    let req = veil_helper::Request::Start {
+                        server: Box::new(profile.server),
                         routing,
                         geo_dir: self.store.dir().to_path_buf(),
-                        tun: Some(TunOptions {
-                            mtu: 1500,
-                            dns_backup: self.store.dir().join("dns-backup.json"),
-                            routes: TunRoutes::All,
-                        }),
-                        endpoints: None,
-                    })
-                    .await?;
-                    self.conn = Some(Conn::Proxy { engine: Box::new(engine), sysproxy: false });
+                        mixed_port: port,
+                        routes: veil_helper::TunRoutes::All,
+                        standby: false,
+                        killswitch: self.standby_allowed(),
+                    };
+                    tokio::task::spawn_blocking(move || veil_helper::call(&req)).await??;
+                    self.conn = Some(Conn::Tun);
+                    self.clear_stall();
+                    self.tun_epoch += 1;
                 }
                 #[cfg(not(windows))]
                 {
@@ -1065,7 +1045,7 @@ impl Core {
         self.standby_allowed() && self.conn.is_none()
     }
 
-    /// Windows has no standby (the TUN runs inside the app).
+    /// Windows has no standby yet (the kill switch is unavailable there in this stage).
     #[cfg(windows)]
     pub async fn start_in_standby(&mut self) {}
 
@@ -1643,51 +1623,131 @@ fn helper_ok(resp: veil_helper::Response) -> Result<()> {
     }
 }
 
-/// Windows: elevation check, UAC restart and the wintun.dll check.
+/// Windows: the helper service (install, current-check) and the wintun.dll check.
 #[cfg(windows)]
 mod win {
     use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
     use std::ptr::null_mut;
+    use std::time::Duration;
 
     use anyhow::{Context, Result, bail};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
-    /// Whether this process runs with an elevated (administrator) token.
-    pub fn is_elevated() -> bool {
-        unsafe {
-            let mut token: HANDLE = null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return false;
+    /// The installed helper must be the one this app ships. When it is missing, not running or
+    /// not that build, the installer runs elevated (one administrator prompt) for this user. A
+    /// declined prompt is an error: the caller starts nothing.
+    pub fn ensure_helper(shipped: &Path) -> Result<()> {
+        if veil_helper::is_current(shipped) {
+            return Ok(());
+        }
+        let sid = current_user_sid()?;
+        let args = super::install_args(&sid).context("the user's SID has an unexpected form")?;
+        tracing::info!("installing the helper from {}", shipped.display());
+        run_installer(shipped, &args)?;
+        // The service starts a moment after the installer exits: give it a few seconds to answer.
+        let running = (0..10).any(|_| {
+            if veil_helper::is_current(shipped) {
+                return true;
             }
-            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-            let mut returned = 0u32;
-            let ok = GetTokenInformation(
-                token,
-                TokenElevation,
-                (&raw mut elevation).cast(),
-                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-                &mut returned,
-            );
-            CloseHandle(token);
-            ok != 0 && elevation.TokenIsElevated != 0
+            std::thread::sleep(Duration::from_millis(500));
+            false
+        });
+        if running {
+            Ok(())
+        } else {
+            bail!("The Veil helper is not running: it did not start after it was installed. Connect again to retry.")
         }
     }
 
-    /// Starts this exe again through the UAC prompt, asking it to connect in TUN mode.
-    pub fn relaunch_elevated() -> Result<()> {
-        // The new copy waits for this process to exit before it opens its WebView
-        // (the user data folder cannot be shared between elevation levels).
-        let args = format!("{} {}={}", super::CONNECT_TUN_ARG, super::AFTER_PID_ARG, std::process::id());
-        match run_as_admin(&args)? {
-            c if c > 32 => Ok(()),
-            // SE_ERR_ACCESSDENIED: the UAC prompt was declined.
-            5 => bail!("Administrator permission was declined; TUN mode cannot start without it"),
-            c => bail!("could not restart Veil as administrator (error {c})"),
+    /// Runs `shipped` with `args` through the UAC prompt (`runas`), hidden, and waits for it to
+    /// exit. A declined prompt, and an installer that fails, are errors.
+    fn run_installer(shipped: &Path, args: &str) -> Result<()> {
+        let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let verb = wide(std::ffi::OsStr::new("runas"));
+        let file = wide(shipped.as_os_str());
+        let params = wide(std::ffi::OsStr::new(args));
+        // The installer starts in the folder it lives in, like the elevated copies of the app.
+        let dir = shipped.parent().map(|d| wide(d.as_os_str()));
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.lpDirectory = dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
+        info.nShow = SW_HIDE;
+        // The UAC prompt blocks until answered: the caller keeps this off the async workers.
+        if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            let code = unsafe { GetLastError() };
+            if code == ERROR_CANCELLED {
+                bail!(
+                    "The Veil helper is not running. Administrator permission was declined, so it was not installed; \
+                     TUN mode cannot start without it. Connect again and approve the prompt to install and start it."
+                );
+            }
+            bail!("could not start the Veil helper installer (error {code})");
         }
+        let process = info.hProcess;
+        if process.is_null() {
+            bail!("could not start the Veil helper installer");
+        }
+        let mut code = 0u32;
+        let exited = unsafe {
+            WaitForSingleObject(process, INFINITE);
+            GetExitCodeProcess(process, &mut code)
+        };
+        unsafe { CloseHandle(process) };
+        if exited == 0 {
+            bail!("could not read the result of the Veil helper installer");
+        }
+        if code != 0 {
+            bail!("the Veil helper installer failed (exit code {code})");
+        }
+        Ok(())
+    }
+
+    /// The SID of the user this process runs as, in its text form (`S-1-5-21-…`).
+    pub fn current_user_sid() -> Result<String> {
+        let mut token: HANDLE = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            bail!("cannot read this process's token (error {})", unsafe { GetLastError() });
+        }
+        let sid = user_sid_text(token);
+        unsafe { CloseHandle(token) };
+        sid
+    }
+
+    /// The `TokenUser` of `token` as SID text.
+    fn user_sid_text(token: HANDLE) -> Result<String> {
+        let mut needed = 0u32;
+        // The first call only reports the size (it fails with "insufficient buffer" by design).
+        unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed) };
+        if needed == 0 {
+            bail!("cannot size the process token (error {})", unsafe { GetLastError() });
+        }
+        // u64 storage: TOKEN_USER needs pointer alignment.
+        let size = needed;
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        if unsafe { GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), size, &mut needed) } == 0 {
+            bail!("cannot read the process token (error {})", unsafe { GetLastError() });
+        }
+        let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+        let mut text: *mut u16 = null_mut();
+        if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 {
+            bail!("cannot convert the user's SID (error {})", unsafe { GetLastError() });
+        }
+        let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+        let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+        unsafe { LocalFree(text.cast()) };
+        Ok(sid)
     }
 
     /// Starts an elevated copy of this exe that only removes what a dead TUN session
@@ -1727,6 +1787,16 @@ mod win {
     }
 }
 
+/// The arguments of the elevated helper installer for the user with `sid`: `--install --sid <SID>`.
+/// None unless `sid` is a well-formed SID text (`S-1-` and digit groups), so no other text reaches
+/// the command line of the elevated process.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn install_args(sid: &str) -> Option<String> {
+    let rest = sid.strip_prefix("S-1-")?;
+    let well_formed = rest.split('-').all(|group| !group.is_empty() && group.bytes().all(|b| b.is_ascii_digit()));
+    well_formed.then(|| format!("--install --sid {sid}"))
+}
+
 /// Command-line flag of the elevated copy: connect in TUN mode as soon as the UI is up.
 pub const CONNECT_TUN_ARG: &str = "--connect-tun";
 
@@ -1751,12 +1821,7 @@ pub fn wants_tun_cleanup<I: IntoIterator<Item = String>>(args: I) -> bool {
     args.into_iter().any(|a| a == TUN_CLEANUP_ARG)
 }
 
-/// Command-line flag of the elevated copy: `--after-pid=N`, wait for process N (the copy
-/// that started us) to exit before touching the WebView.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub const AFTER_PID_ARG: &str = "--after-pid";
-
-/// The pid given with `--after-pid=N`, if any.
+/// The pid given with `--after-pid=N` (an older elevated copy waits for that process to exit), if any.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn after_pid<I: IntoIterator<Item = String>>(args: I) -> Option<u32> {
     args.into_iter().find_map(|a| a.strip_prefix("--after-pid=")?.parse().ok())
@@ -1802,8 +1867,7 @@ async fn lift_kill_switch() {
 #[cfg(windows)]
 async fn lift_kill_switch() {}
 
-/// The helper ships next to the app binary (Contents/MacOS in the bundle).
-#[cfg(not(windows))]
+/// The helper ships next to the app binary (Contents/MacOS in the bundle; beside Veil.exe on Windows).
 fn helper_binary() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().context("no exe dir")?;
@@ -1811,7 +1875,7 @@ fn helper_binary() -> Result<PathBuf> {
         dir.join(format!("veil-helper{}", std::env::consts::EXE_SUFFIX)),
         // Dev-only fallback: never run a binary found via a relative path as root in release builds.
         #[cfg(debug_assertions)]
-        dir.join("../../target/release/veil-helper"),
+        dir.join(format!("../../target/release/veil-helper{}", std::env::consts::EXE_SUFFIX)),
     ] {
         if candidate.exists() {
             return Ok(candidate);
@@ -2188,7 +2252,7 @@ mod standby_tests {
 
 #[cfg(test)]
 mod arg_tests {
-    use super::{after_pid, wants_connect_tun, wants_tun_cleanup};
+    use super::{after_pid, install_args, wants_connect_tun, wants_tun_cleanup};
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
@@ -2215,6 +2279,19 @@ mod arg_tests {
         assert_eq!(after_pid(args(&["--after-pid=x"])), None);
         assert_eq!(after_pid(args(&["--after-pid"])), None);
         assert_eq!(after_pid(args(&[])), None);
+    }
+
+    #[test]
+    fn installer_arguments_take_only_a_sid_text() {
+        assert_eq!(
+            install_args("S-1-5-21-1000-2000-3000-1001").as_deref(),
+            Some("--install --sid S-1-5-21-1000-2000-3000-1001")
+        );
+        assert_eq!(install_args("S-1-5-18").as_deref(), Some("--install --sid S-1-5-18"));
+        let bad = ["", "S-1-", "s-1-5-18", "S-1-5-21-x", "S-1-5-18 --uninstall", "S-1-5-18\"", "S-1-5--18", "S-1-5-18-"];
+        for text in bad {
+            assert_eq!(install_args(text), None, "{text:?}");
+        }
     }
 }
 

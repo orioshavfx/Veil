@@ -46,7 +46,7 @@ const MODE_DESC = {
   },
   windows: {
     proxy: 'Uses the Windows system proxy. No administrator rights needed.',
-    tun: 'Routes all traffic, including apps that ignore the proxy. Veil restarts with administrator permission (Windows asks you to confirm).',
+    tun: 'Routes all traffic, including apps that ignore the proxy. Veil’s helper service runs the tunnel; the first connection installs it and asks for administrator permission once.',
   },
 };
 const ROUTING_DESC = {
