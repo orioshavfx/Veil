@@ -143,12 +143,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
-        # Neither --draft nor --prerelease, also for versions like 1.0.0-beta.2: the app asks
-        # releases/latest/download/latest.json, and GitHub's "latest release" skips drafts and
-        # prereleases, so such a release would never reach the installed apps.
+        # Stable versions are "latest": the app asks releases/latest/download/latest.json, and GitHub's
+        # "latest release" skips drafts and prereleases. Alpha, beta and rc tags are prereleases and never
+        # "latest", so stable installs (releases/latest) do not see them.
         run: |
-          # Alpha tags are prereleases and never "latest": stable installs (releases/latest) do not see them.
-          case "$TAG" in *-alpha.*) MARK="--prerelease" ;; *) MARK="--latest" ;; esac
+          case "$TAG" in *-alpha.*|*-beta.*|*-rc.*) MARK="--prerelease" ;; *) MARK="--latest" ;; esac
           if ! gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release create "$TAG" \
               dist/Veil.zip dist/Veil.app.tar.gz dist/Veil.app.tar.gz.sig dist/latest.json dist/SHA256SUMS \
@@ -164,8 +163,8 @@ jobs:
           TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          # An alpha must never move the Homebrew cask (stable users would get it).
-          case "$VERSION" in *-alpha.*) echo "alpha release: cask not bumped"; exit 0 ;; esac
+          # A prerelease (alpha, beta, rc) must never move the Homebrew cask (stable users would get it).
+          case "$VERSION" in *-alpha.*|*-beta.*|*-rc.*) echo "prerelease: cask not bumped"; exit 0 ;; esac
           if [ -z "$TAP_TOKEN" ]; then
             echo "::warning::the TAP_TOKEN secret is not set: orioshavfx/homebrew-veil was not updated"
             exit 0

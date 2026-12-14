@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.0-beta.1
+
+A prerelease. macOS is the platform this release is for. The Linux and Windows builds are attached as they are: they were not tested live for this release.
+
+### Added
+
+- Windows: TUN runs in the Veil helper service. One administrator prompt installs the helper; the app itself does not need to run as administrator. No kill switch on Windows yet: the option is off there.
+- Linux: kill switch in TUN mode (nftables), with the same phases as macOS: session, held and boot. Not tested on a live system yet.
+
+### Changed
+
+- Release publishing: beta and rc tags are prereleases, like alpha tags. They never become "latest" and never move the Homebrew cask.
+
 ## 2.0.0-alpha.5
 
 ### Fixed
