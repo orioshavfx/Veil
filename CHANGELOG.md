@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.0-beta.2
+
+A prerelease. Fixes the Windows package of beta.1.
+
+### Fixed
+
+- Windows: the portable zip now contains `veil-helper.exe`. Without it TUN mode failed with "veil-helper not found next to Veil.exe".
+- Windows kit README: the TUN instructions match the helper-service flow (one UAC prompt on the first TUN connection; the app does not restart as administrator).
+
 ## 2.0.0-beta.1
 
 A prerelease. macOS is the platform this release is for. The Linux and Windows builds are attached as they are: they were not tested live for this release.
