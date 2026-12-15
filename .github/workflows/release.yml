@@ -268,6 +268,8 @@ jobs:
           mkdir -p dist/Veil-windows dist/windows-release
           cp target/release/veil-app.exe dist/Veil-windows/Veil.exe
           cp target/release/veil.exe dist/Veil-windows/veil-cli.exe
+          # The app looks for veil-helper.exe next to Veil.exe before TUN mode (core.rs helper_binary).
+          cp target/release/veil-helper.exe dist/Veil-windows/veil-helper.exe
 
           if [ ! -f app/src-tauri/resources/wintun.dll ]; then
             bash app/fetch-wintun.sh || {
