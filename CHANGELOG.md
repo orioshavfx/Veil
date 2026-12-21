@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.0.0
+
+The first stable release of the 2.0 line. macOS is the platform this release is for. The Linux and Windows builds are not part of this release.
+
+### Added
+
+- Kill switch on macOS: session, held and boot phases, with the server's addresses kept across a reboot.
+- Windows: TUN runs in the Veil helper service (one administrator prompt on the first connection).
+- Linux: kill switch in TUN mode (nftables), not yet tested on a live system.
+
+### Fixed
+
+- Windows: the portable zip contains `veil-helper.exe`.
+- Kill switch: the server's name is resolved again every 30 seconds while the block holds, and the latency is measured through the addresses the helper lets through.
+- Settings → Startup: "Hide the Dock icon" works.
+
 ## 2.0.0-beta.2
 
 A prerelease. Fixes the Windows package of beta.1.
