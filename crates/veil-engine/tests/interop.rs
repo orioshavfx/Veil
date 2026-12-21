@@ -119,6 +119,7 @@ async fn roundtrip(link: &str) {
         routing: veil_config::RoutingConfig::proxy_all(),
         geo_dir: std::env::temp_dir(),
         tun: None,
+        endpoints: None,
     })
     .await
     .unwrap();

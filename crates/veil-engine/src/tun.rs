@@ -28,6 +28,10 @@ use veil_config::ServerConfig;
 
 use crate::engine::Shared;
 
+/// The device name on Linux. The kill switch's rules name it, so it is fixed (it must pass
+/// `killswitch::nft::valid_tun_name_nft`).
+#[cfg(target_os = "linux")]
+pub const LINUX_TUN_NAME: &str = "veil0";
 const TUN_ADDR: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 const TUN_PREFIX: u8 = 15;
 /// What the system resolver is pointed at; every UDP/53 packet is answered anyway.
@@ -54,6 +58,46 @@ const NET_STABLE_POLLS: u32 = 2;
 /// through it, for sockets that must bypass any tunnel (ours or another VPN's).
 pub fn physical_bypass() -> Result<(String, Bypass)> {
     physical_net().map(|(phys, bypass, _)| (phys, bypass))
+}
+
+/// Addresses of a server host name, resolved over the physical interface with the DNS servers
+/// the bypass uses. Never the system resolver: while a TUN is up it answers with fake addresses
+/// (see [`FakeIp`]). A literal address is returned as it is. Used by the kill switch helper,
+/// which resolves the server itself and then dials the address (see `ServerConfig::pinned`).
+pub async fn resolve_server(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
+    let addr = Address::from_host(host, port);
+    if let Address::Socket(sa) = addr {
+        return Ok(vec![sa.ip()]);
+    }
+    let bypass = tokio::task::spawn_blocking(physical_for_resolution).await.map_err(io::Error::other)??;
+    let addrs = dial::resolve_with(&addr, Some(&bypass)).await?;
+    Ok(addrs.into_iter().map(|a| a.ip()).collect())
+}
+
+/// The physical bypass seen the last time the default route was not a tunnel's. While a TUN
+/// holds the default route, the physical interface can no longer be read from the route.
+static LAST_PHYSICAL: Mutex<Option<Bypass>> = Mutex::new(None);
+
+/// The bypass the kill switch helper uses for its own sockets (its downloads and lookups): the
+/// physical interface, even while a TUN holds the default route. Blocking: it runs `route`.
+pub fn helper_bypass() -> io::Result<Bypass> {
+    physical_for_resolution()
+}
+
+/// The bypass for the helper's own lookups: the current physical one when the default route
+/// shows it, otherwise the one seen last (a TUN is up, and its routes name the tunnel instead).
+fn physical_for_resolution() -> io::Result<Bypass> {
+    match physical_bypass() {
+        Ok((phys, bypass)) if !phys.starts_with("utun") => {
+            *LAST_PHYSICAL.lock().unwrap() = Some(bypass.clone());
+            Ok(bypass)
+        }
+        _ => LAST_PHYSICAL
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| io::Error::other("no physical network known (offline?)")),
+    }
 }
 
 /// Like [`physical_bypass`], plus the system's own DNS servers (without the fallbacks).
@@ -337,7 +381,12 @@ mod nrpt {
 }
 
 impl Tun {
-    pub(crate) async fn start(shared: Arc<Shared>, opts: TunOptions, server: &ServerConfig) -> Result<Self> {
+    pub(crate) async fn start(
+        shared: Arc<Shared>,
+        opts: TunOptions,
+        server: &ServerConfig,
+        endpoints: &[IpAddr],
+    ) -> Result<Self> {
         #[cfg(unix)]
         if unsafe { libc::geteuid() } != 0 {
             anyhow::bail!("TUN mode needs root: run with sudo");
@@ -383,7 +432,7 @@ impl Tun {
             // From here on the system depends on this process: have someone watch it.
             #[cfg(windows)]
             veil_sysproxy::spawn_tun_guard();
-            tun.server_changed(server).await;
+            tun.server_changed(server, endpoints).await;
             // Last, with the stack running and the server reachable around the tunnel.
             #[cfg(windows)]
             if !crate::engine::shutting_down() {
@@ -445,6 +494,9 @@ impl Tun {
         // A fixed alias: cleanup and veil-rescue.ps1 recognise our adapter by it (and its address).
         #[cfg(windows)]
         let builder = builder.name(veil_sysproxy::TUN_ADAPTER_NAME);
+        // A fixed name, so the kill switch's nftables rules can name the device (see `killswitch::nft`).
+        #[cfg(target_os = "linux")]
+        let builder = builder.name(LINUX_TUN_NAME);
         let dev = builder
             .ipv4(TUN_ADDR, TUN_PREFIX, None)
             .ipv6(TUN_ADDR6, 64)
@@ -585,6 +637,11 @@ impl Tun {
         })
     }
 
+    /// The device name the system gave the adapter.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// True once the packet loop has ended on its own: the tunnel no longer works and
     /// the owner should stop it and report "disconnected".
     pub(crate) fn is_dead(&self) -> bool {
@@ -632,18 +689,24 @@ impl Tun {
         }
     }
 
-    /// Routes the (new) proxy server's address around the tunnel.
+    /// Routes the (new) proxy server's addresses around the tunnel: every address in `endpoints`
+    /// when the engine dials a list, otherwise the ones the server name resolves to.
     /// The server is remembered even without a gateway: the network watcher routes it
     /// once there is one, and again through every new gateway.
-    pub(crate) async fn server_changed(&self, server: &ServerConfig) {
-        let addr = Address::from_host(&server.address, server.port);
-        let ips: Vec<IpAddr> = match dial::resolve(&addr).await {
-            Ok(a) => a.iter().map(|s| s.ip()).collect(),
-            Err(e) => {
-                tracing::warn!("cannot resolve server for host route: {e}");
-                return;
+    pub(crate) async fn server_changed(&self, server: &ServerConfig, endpoints: &[IpAddr]) {
+        let resolved: Vec<IpAddr> = if endpoints.is_empty() {
+            let addr = Address::from_host(&server.address, server.port);
+            match dial::resolve(&addr).await {
+                Ok(a) => a.iter().map(|s| s.ip()).collect(),
+                Err(e) => {
+                    tracing::warn!("cannot resolve server for host route: {e}");
+                    return;
+                }
             }
+        } else {
+            Vec::new()
         };
+        let ips = host_route_ips(endpoints, resolved);
         // Held across the route changes: the watcher must not re-route meanwhile.
         let mut net = self.net.lock().await;
         for ip in &ips {
@@ -806,6 +869,20 @@ async fn undo_routes(name: String, phys: String, scoped_default: bool) {
         }
     })
     .await;
+}
+
+/// The addresses that get a host route around the tunnel: the endpoints the engine dials when it
+/// was given a list (every one of them, so a new address does not go through the TUN), otherwise
+/// the addresses the server name resolved to. Duplicates are dropped, order kept.
+fn host_route_ips(endpoints: &[IpAddr], resolved: Vec<IpAddr>) -> Vec<IpAddr> {
+    let source = if endpoints.is_empty() { resolved } else { endpoints.to_vec() };
+    let mut ips: Vec<IpAddr> = Vec::with_capacity(source.len());
+    for ip in source {
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    ips
 }
 
 /// Adds host routes through `gw`; returns the ones added. Blocking.
@@ -1009,6 +1086,20 @@ async fn forward_dns(query: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_routes_follow_the_endpoint_list() {
+        let a: IpAddr = "203.0.113.7".parse().unwrap();
+        let b: IpAddr = "203.0.113.8".parse().unwrap();
+        let v6: IpAddr = "2001:db8::7".parse().unwrap();
+        // With a list, the resolved names are ignored: every endpoint gets its route.
+        assert_eq!(host_route_ips(&[a, b, v6], vec![a]), vec![a, b, v6]);
+        // Duplicates in the list are routed once.
+        assert_eq!(host_route_ips(&[a, b, a], Vec::new()), vec![a, b]);
+        // Without a list, the single-host behaviour: what the name resolved to.
+        assert_eq!(host_route_ips(&[], vec![b, a, b]), vec![b, a]);
+        assert!(host_route_ips(&[], Vec::new()).is_empty());
+    }
 
     #[test]
     fn fake_pool() {

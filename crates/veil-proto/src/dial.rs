@@ -231,9 +231,20 @@ pub async fn tcp_connect(addr: &Address) -> io::Result<TcpStream> {
 
 /// Like [`tcp_connect`], with an explicit interface pinning.
 pub async fn tcp_connect_with(addr: &Address, pin: Option<&Bypass>) -> io::Result<TcpStream> {
+    connect_in_order(&resolve_with(addr, pin).await?, pin).await
+}
+
+/// Opens a TCP connection to the first of `addrs` that accepts it, in the given order and
+/// without any name resolution.
+pub async fn tcp_connect_addrs(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
+    let pin = bypass();
+    connect_in_order(addrs, pin.as_deref()).await
+}
+
+async fn connect_in_order(addrs: &[SocketAddr], pin: Option<&Bypass>) -> io::Result<TcpStream> {
     let mut last_err = None;
-    for sa in resolve_with(addr, pin).await? {
-        match timeout(CONNECT_TIMEOUT, connect_one(sa, pin)).await {
+    for sa in addrs {
+        match timeout(CONNECT_TIMEOUT, connect_one(*sa, pin)).await {
             Ok(Ok(s)) => {
                 s.set_nodelay(true)?;
                 return Ok(s);

@@ -4,10 +4,11 @@ What works: the Veil app (window + tray icon), subscriptions, all protocols
 (VLESS/REALITY/Vision, VMess, Trojan, Shadowsocks, Hysteria2), Proxy mode with
 the Windows system proxy, TUN mode, site and app rules.
 
-Files: Veil.exe (the app), veil-cli.exe (command-line tool: the test script uses it,
+Files: Veil.exe (the app), veil-helper.exe (the helper service for TUN mode; Veil
+installs it once, see step 5), veil-cli.exe (command-line tool: the test script uses it,
 and Veil starts it in TUN mode to clean up if the app dies), wintun.dll (TUN driver,
 needed for TUN mode), veil-rescue.ps1 (puts the network back
-if something went wrong, see step 5). Keep them together in one folder.
+if something went wrong, see step 5). Keep them all together in one folder.
 
 1. Unzip this folder anywhere (e.g. Documents\Veil).
 2. Windows may block files downloaded from the internet. In PowerShell, in this folder:
@@ -31,12 +32,16 @@ if something went wrong, see step 5). Keep them together in one folder.
    - Switch Windows between light and dark mode: the tray icon should stay visible.
 
 5. TUN mode (all traffic, including apps that ignore the proxy):
-   - wintun.dll must be next to Veil.exe, otherwise Veil says
-     "wintun.dll not found next to Veil.exe".
-   - Settings -> Mode -> TUN, then press the power button. Windows shows the
-     UAC prompt; Veil restarts with administrator rights and connects by itself.
-     If you decline the prompt, Veil stays as it was and shows
-     "Administrator permission was declined".
+   - wintun.dll and veil-helper.exe must be next to Veil.exe, otherwise Veil says
+     "wintun.dll not found next to Veil.exe" or "veil-helper not found next to Veil.exe".
+   - Settings -> Mode -> TUN, then press the power button. The first time, Windows
+     shows one UAC prompt: Veil installs the helper service (it copies veil-helper.exe
+     to C:\Program Files\Veil\Helper and keeps its state in C:\ProgramData\Veil\helper),
+     and then connects by itself. The app itself does not restart as administrator.
+     Later connections do not ask again.
+   - If you decline the UAC prompt, nothing is installed and Veil shows
+     "Administrator permission was declined, so it was not installed; TUN mode cannot
+     start without it". Connect again and approve the prompt.
    - Check https://api.ipify.org: it should show the server's IP. The system
      proxy stays off in TUN mode.
    - To undo everything: press the power button again or Quit Veil from the tray.

@@ -46,7 +46,7 @@ const MODE_DESC = {
   },
   windows: {
     proxy: 'Uses the Windows system proxy. No administrator rights needed.',
-    tun: 'Routes all traffic, including apps that ignore the proxy. Veil restarts with administrator permission (Windows asks you to confirm).',
+    tun: 'Routes all traffic, including apps that ignore the proxy. Veil’s helper service runs the tunnel; the first connection installs it and asks for administrator permission once.',
   },
 };
 const ROUTING_DESC = {
@@ -175,8 +175,14 @@ function render() {
   hero.classList.toggle('on', s.connected);
   hero.classList.toggle('standby', !s.connected && s.standby);
   hero.classList.toggle('busy', Boolean(busyLabel));
+  // A stalled tunnel is still connected: the server does not answer (Reconnect dials it again).
+  hero.classList.toggle('stalled', Boolean(s.stalled));
   $('status').textContent = busyLabel
-    || (s.connected ? 'Connected' : s.standby ? 'Standby — VPN traffic blocked' : 'Disconnected');
+    || (s.connected ? (s.stalled ? 'Connected — server not responding' : 'Connected')
+      : s.standby ? 'Standby — VPN traffic blocked' : 'Disconnected');
+  $('reconnect').hidden = !s.stalled || Boolean(busyLabel);
+  $('notice').hidden = !s.notice;
+  $('notice').textContent = s.notice || '';
   $('status').title = !s.connected && s.standby
     ? 'Sites and apps that use the VPN are blocked until you connect again. Quit Veil to restore normal internet.'
     : '';
@@ -202,9 +208,23 @@ function render() {
   $('kill-switch-row').hidden = !killShown;
   $('kill-switch-desc').hidden = !killShown;
   $('kill-switch').checked = Boolean(s.kill_switch);
+  // The kill switch options need the helper's rules (pf on macOS, nftables on Linux) and the kill switch on.
+  const optionsShown = killShown && Boolean(s.kill_switch) && (s.platform === 'macos' || s.platform === 'linux');
+  $('keep-block-row').hidden = !optionsShown;
+  $('keep-block-desc').hidden = !optionsShown;
+  $('keep-block-on-quit').checked = Boolean(s.keep_block_on_quit);
+  $('block-after-reboot-row').hidden = !optionsShown;
+  $('block-after-reboot-desc').hidden = !optionsShown;
+  $('block-after-reboot').checked = Boolean(s.block_after_reboot);
   $('launch-at-login').checked = Boolean(s.launch_at_login);
+  // Forced on while the boot block is on: it cannot be turned off then.
+  $('launch-at-login').disabled = Boolean(s.block_after_reboot);
+  $('launch-locked').hidden = !s.block_after_reboot;
   $('launch-at-login-row').hidden = !s.autostart_available;
   $('auto-connect').checked = Boolean(s.auto_connect);
+  $('hide-dock-row').hidden = !s.dock_icon_available;
+  $('hide-dock-desc').hidden = !s.dock_icon_available;
+  $('hide-dock-icon').checked = Boolean(s.hide_dock_icon);
   if ($('routing').children.length !== s.presets.length) {
     $('routing').replaceChildren(...s.presets.map(([name, label]) => {
       const b = el('button', null, label);
@@ -315,6 +335,9 @@ $('power').onclick = () => {
   const on = state.connected;
   action(on ? 'Disconnecting…' : 'Connecting…', () => call(on ? 'disconnect' : 'connect'));
 };
+
+// The server does not answer: connect again through the running tunnel (the backend reconnects).
+$('reconnect').onclick = () => action('Reconnecting…', () => call('connect'));
 
 $('add').onsubmit = (e) => {
   e.preventDefault();
@@ -602,6 +625,9 @@ function renderUpdates() {
   $('check-update').textContent = checking ? 'Checking…' : 'Check for updates';
   $('check-updates-row').hidden = !ready;
   $('updates-desc').hidden = !ready;
+  $('updates-direct-row').hidden = !ready;
+  $('updates-direct-desc').hidden = !ready;
+  if (state) $('updates-direct').checked = Boolean(state.updates_direct);
   $('update-pill').hidden = !(ready && u.available);
   let text = '';
   if (u.availability === 'unsupported') text = `Veil does not update itself on this system. Download new versions from ${u.releases_page}`;
@@ -668,9 +694,19 @@ $('install-update').onclick = () => {
   if (installing) return;
   // A connection is being set up: the backend refuses too, say it here first.
   if (busy) { toast('Wait until Veil has finished connecting, then install the update.', true); return; }
+  // With the kill switch on (TUN mode), the update downloads through the running VPN and the
+  // block stays while Veil restarts. Without a connection it waits: say so instead of asking.
+  const enforced = Boolean(state?.kill_switch && state?.standby_available && state?.mode === 'tun');
+  if (enforced && !state?.connected) {
+    toast('The update waits for the VPN connection. Connect, then install the update.', true);
+    return;
+  }
   // Installing stops the VPN (a standby too): ask first, inline (window.confirm would block
   // the webview).
   if (state?.connected || state?.standby) {
+    $('update-confirm-text').textContent = enforced
+      ? 'Veil restarts to install the update. The VPN stops with the restart, and the kill switch keeps traffic blocked until Veil is open again. Install anyway?'
+      : 'This turns the VPN off, protection (kill switch) will be off until you connect again. Install anyway?';
     confirming = true;
     renderUpdates();
     $('update-confirm-no').focus();
@@ -721,6 +757,30 @@ $('launch-at-login').onchange = (e) => {
 $('check-updates').onchange = (e) => {
   const enabled = e.target.checked;
   call('set_check_updates', { enabled }).catch(() => { e.target.checked = !enabled; });
+};
+
+$('keep-block-on-quit').onchange = (e) => {
+  const enabled = e.target.checked;
+  call('set_keep_block_on_quit', { enabled }).catch(() => { e.target.checked = !enabled; });
+};
+
+$('hide-dock-icon').onchange = (e) => {
+  const enabled = e.target.checked;
+  call('set_hide_dock_icon', { enabled }).catch(() => { e.target.checked = !enabled; });
+};
+
+// The helper arms or disarms the boot block (it may ask for the administrator password first).
+// The state is read back afterwards, so a refused change shows the real setting.
+$('block-after-reboot').onchange = (e) => {
+  const enabled = e.target.checked;
+  if (busy) { e.target.checked = !enabled; return; }
+  action(null, () => call('set_block_after_reboot', { enabled })).catch(() => {});
+};
+
+$('updates-direct').onchange = (e) => {
+  const enabled = e.target.checked;
+  if (busy) { e.target.checked = !enabled; return; }
+  action(null, () => call('set_updates_direct', { enabled })).catch(() => {});
 };
 
 $('update-pill').onclick = () => {

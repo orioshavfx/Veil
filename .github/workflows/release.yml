@@ -26,6 +26,11 @@ on:
         description: "Release tag, v<version> of app/src-tauri/tauri.conf.json (e.g. v1.0.0-beta.1)"
         required: true
         type: string
+      macos_only:
+        description: "Build and publish the macOS release only (skip Linux and Windows)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -39,7 +44,7 @@ env:
 
 jobs:
   macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -143,14 +148,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
-        # Neither --draft nor --prerelease, also for versions like 1.0.0-beta.2: the app asks
-        # releases/latest/download/latest.json, and GitHub's "latest release" skips drafts and
-        # prereleases, so such a release would never reach the installed apps.
+        # Stable versions are "latest": the app asks releases/latest/download/latest.json, and GitHub's
+        # "latest release" skips drafts and prereleases. Alpha, beta and rc tags are prereleases and never
+        # "latest", so stable installs (releases/latest) do not see them.
         run: |
+          case "$TAG" in *-alpha.*|*-beta.*|*-rc.*) MARK="--prerelease" ;; *) MARK="--latest" ;; esac
           if ! gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release create "$TAG" \
               dist/Veil.zip dist/Veil.app.tar.gz dist/Veil.app.tar.gz.sig dist/latest.json dist/SHA256SUMS \
-              --title "Veil $TAG" --notes-file notes.md --latest --target "$GITHUB_SHA"
+              --title "Veil $TAG" --notes-file notes.md $MARK --target "$GITHUB_SHA"
           else
             gh release upload "$TAG" \
               dist/Veil.zip dist/Veil.app.tar.gz dist/Veil.app.tar.gz.sig dist/latest.json dist/SHA256SUMS \
@@ -162,6 +168,8 @@ jobs:
           TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          # A prerelease (alpha, beta, rc) must never move the Homebrew cask (stable users would get it).
+          case "$VERSION" in *-alpha.*|*-beta.*|*-rc.*) echo "prerelease: cask not bumped"; exit 0 ;; esac
           if [ -z "$TAP_TOKEN" ]; then
             echo "::warning::the TAP_TOKEN secret is not set: orioshavfx/homebrew-veil was not updated"
             exit 0
@@ -171,6 +179,7 @@ jobs:
             -f version="$VERSION" -f sha256="$SHA256"
 
   linux:
+    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -225,6 +234,7 @@ jobs:
           if-no-files-found: error
 
   attach-linux:
+    if: ${{ !inputs.macos_only }}
     needs: [macos, linux]
     runs-on: ubuntu-latest
     steps:
@@ -240,6 +250,7 @@ jobs:
           gh release upload "$TAG" dist/linux/* --clobber -R "${GITHUB_REPOSITORY}"
 
   windows:
+    if: ${{ !inputs.macos_only }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -265,6 +276,8 @@ jobs:
           mkdir -p dist/Veil-windows dist/windows-release
           cp target/release/veil-app.exe dist/Veil-windows/Veil.exe
           cp target/release/veil.exe dist/Veil-windows/veil-cli.exe
+          # The app looks for veil-helper.exe next to Veil.exe before TUN mode (core.rs helper_binary).
+          cp target/release/veil-helper.exe dist/Veil-windows/veil-helper.exe
 
           if [ ! -f app/src-tauri/resources/wintun.dll ]; then
             bash app/fetch-wintun.sh || {
@@ -295,6 +308,7 @@ jobs:
           if-no-files-found: error
 
   linux-cli:
+    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -331,6 +345,7 @@ jobs:
           if-no-files-found: error
 
   attach-windows-and-cli:
+    if: ${{ !inputs.macos_only }}
     needs: [macos, windows, linux-cli]
     runs-on: ubuntu-latest
     steps:
