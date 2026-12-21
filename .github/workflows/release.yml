@@ -26,6 +26,11 @@ on:
         description: "Release tag, v<version> of app/src-tauri/tauri.conf.json (e.g. v1.0.0-beta.1)"
         required: true
         type: string
+      macos_only:
+        description: "Build and publish the macOS release only (skip Linux and Windows)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -174,6 +179,7 @@ jobs:
             -f version="$VERSION" -f sha256="$SHA256"
 
   linux:
+    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -228,6 +234,7 @@ jobs:
           if-no-files-found: error
 
   attach-linux:
+    if: ${{ !inputs.macos_only }}
     needs: [macos, linux]
     runs-on: ubuntu-latest
     steps:
@@ -243,6 +250,7 @@ jobs:
           gh release upload "$TAG" dist/linux/* --clobber -R "${GITHUB_REPOSITORY}"
 
   windows:
+    if: ${{ !inputs.macos_only }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -300,6 +308,7 @@ jobs:
           if-no-files-found: error
 
   linux-cli:
+    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -336,6 +345,7 @@ jobs:
           if-no-files-found: error
 
   attach-windows-and-cli:
+    if: ${{ !inputs.macos_only }}
     needs: [macos, windows, linux-cli]
     runs-on: ubuntu-latest
     steps:
