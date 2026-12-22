@@ -5,7 +5,7 @@
 /// The service name (the same label as the Unix daemons).
 pub const SERVICE_NAME: &str = crate::LABEL;
 pub const SERVICE_DISPLAY_NAME: &str = "Veil helper";
-/// The service starts after the Base Filtering Engine (ordering only; no filters in stage 1).
+/// The service starts after the Base Filtering Engine, which holds the kill switch filters.
 pub const SERVICE_DEPENDENCY: &str = "BFE";
 /// The named pipe the requests come in on.
 pub const PIPE_NAME: &str = r"\\.\pipe\dev.veil.helper";
@@ -146,6 +146,29 @@ pub fn service_bin_path(exe: &str, user_sid: &str) -> Result<String, String> {
     Ok(format!("\"{exe}\" --service --sid {user_sid}"))
 }
 
+/// The user's SID in the command line of an installed service (see [`service_bin_path`]).
+pub fn sid_in_bin_path(bin_path: &str) -> Option<&str> {
+    let args = bin_path.rsplit('"').next()?;
+    let sid = args.trim().strip_prefix("--service --sid ")?.trim();
+    valid_sid(sid).then_some(sid)
+}
+
+/// Exit code of `--install` when the folder it runs from is not safe to install from (see
+/// [`source_folder_refusal`]). Any other failure is 1.
+pub const EXIT_UNSAFE_FOLDER: u8 = 3;
+
+/// What the app says for a failed `--install`.
+pub fn install_failure(code: u32, folder: &str) -> String {
+    if code == u32::from(EXIT_UNSAFE_FOLDER) {
+        format!(
+            "Veil's helper cannot be installed from {folder}: any program of yours can change files there, and the helper \
+             runs with administrator rights. Install Veil with its installer (it goes to Program Files), or use Proxy mode."
+        )
+    } else {
+        format!("the Veil helper installer failed (exit code {code})")
+    }
+}
+
 /// One step of an install, in the order it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallStep {
@@ -180,8 +203,12 @@ pub fn install_steps() -> [InstallStep; 7] {
 /// One step of an uninstall, in the order it runs. Any failure before `DeleteService` aborts the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UninstallStep {
-    /// Stop the service and wait for STOPPED, so nothing runs while the files go.
+    /// Stop the service and wait for STOPPED, so nothing runs while the files go and nothing puts the
+    /// filters back.
     StopService,
+    /// Remove the kill switch: the cache of "block after reboot", then every filter. If this fails, the
+    /// service stays (and is started again), because it is what can still lift the block.
+    LiftBlock,
     DeleteService,
     /// The executable and wintun.dll, then the install folder if empty.
     RemoveFiles,
@@ -189,9 +216,10 @@ pub enum UninstallStep {
     RemoveStateDirs,
 }
 
-pub fn uninstall_steps() -> [UninstallStep; 4] {
+pub fn uninstall_steps() -> [UninstallStep; 5] {
     [
         UninstallStep::StopService,
+        UninstallStep::LiftBlock,
         UninstallStep::DeleteService,
         UninstallStep::RemoveFiles,
         UninstallStep::RemoveStateDirs,
@@ -251,6 +279,22 @@ mod tests {
     fn service_bin_path_refuses_a_quote_or_a_bad_sid() {
         assert!(service_bin_path(r#"C:\a"b\veil-helper.exe"#, SID).is_err());
         assert!(service_bin_path(r"C:\x\veil-helper.exe", "S-1-5-18 --service").is_err());
+    }
+
+    #[test]
+    fn the_sid_of_an_installed_service_is_read_back() {
+        let bin = service_bin_path(r"C:\Program Files\Veil\Helper\veil-helper.exe", SID).unwrap();
+        assert_eq!(sid_in_bin_path(&bin), Some(SID));
+        for bad in ["", "\"C:\\x.exe\"", "\"C:\\x.exe\" --service --sid S-1-5-x", "\"C:\\x.exe\" --install --sid S-1-5-18"] {
+            assert_eq!(sid_in_bin_path(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_refused_folder_is_explained() {
+        let text = install_failure(u32::from(EXIT_UNSAFE_FOLDER), r"C:\Users\a\Veil");
+        assert!(text.contains(r"C:\Users\a\Veil") && text.contains("installer"), "{text}");
+        assert!(install_failure(1, "x").contains("exit code 1"));
     }
 
     #[test]
@@ -320,8 +364,10 @@ mod tests {
         let steps = uninstall_steps();
         let at = |s: UninstallStep| steps.iter().position(|x| *x == s).expect("step present");
         assert_eq!(steps[0], UninstallStep::StopService);
-        // DeleteService only after the service is stopped; files only after the service is gone.
-        assert!(at(UninstallStep::StopService) < at(UninstallStep::DeleteService));
+        // The block goes while the service cannot restore it, and before the service itself.
+        assert!(at(UninstallStep::StopService) < at(UninstallStep::LiftBlock));
+        assert!(at(UninstallStep::LiftBlock) < at(UninstallStep::DeleteService));
+        // Files only after the service is gone.
         assert!(at(UninstallStep::DeleteService) < at(UninstallStep::RemoveFiles));
         assert!(at(UninstallStep::RemoveFiles) < at(UninstallStep::RemoveStateDirs));
         assert_eq!(steps[steps.len() - 1], UninstallStep::RemoveStateDirs);

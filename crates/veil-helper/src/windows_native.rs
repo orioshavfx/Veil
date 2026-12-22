@@ -6,6 +6,8 @@
 //! beyond its owner's lifetime.
 
 #![allow(unsafe_code)]
+// A HANDLE is a pointer to clippy, but nothing here reads through one: Windows checks it.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -46,13 +48,14 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
-    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_ACTION,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
+    QueryServiceConfigW, QueryServiceStatusEx, SC_ACTION,
     SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
     SC_STATUS_PROCESS_INFO, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG,
     SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
     SERVICE_CONFIG_SERVICE_SID_INFO, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
     SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE,
-    SERVICE_QUERY_STATUS, SERVICE_SID_INFO, SERVICE_SID_TYPE_UNRESTRICTED, SERVICE_START,
+    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_SID_INFO, SERVICE_SID_TYPE_UNRESTRICTED, SERVICE_START,
     SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
     SERVICE_WIN32_OWN_PROCESS, StartServiceW,
 };
@@ -130,6 +133,23 @@ pub fn wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
+/// The text of a NUL-terminated wide string; empty for a null pointer.
+///
+/// # Safety
+/// `text` is null or points at a NUL-terminated string.
+pub unsafe fn from_wide_ptr(text: *const u16) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+    }
+}
+
 fn wide_path(p: &Path) -> Vec<u16> {
     p.as_os_str()
         .encode_wide()
@@ -166,15 +186,9 @@ fn sid_to_string(ptr: *mut c_void) -> Result<String> {
         return Err(last_error("ConvertSidToStringSidW"));
     }
     let owned = LocalBox(text.cast());
-    let mut len = 0usize;
-    unsafe {
-        while *text.add(len) != 0 {
-            len += 1;
-        }
-        let out = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
-        drop(owned);
-        Ok(out)
-    }
+    let out = unsafe { from_wide_ptr(text) };
+    drop(owned);
+    Ok(out)
 }
 
 /// Runs `GetTokenInformation` for `class` and returns the bytes in a buffer aligned for the structures
@@ -502,6 +516,22 @@ pub fn open_no_follow(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
+/// Opens a file that only SYSTEM or the administrators can have written: a regular file, no link, owned by one
+/// of them. The checks are made on the open handle.
+pub fn open_trusted_file(path: &Path) -> Result<File> {
+    let file = open_no_follow(path).map_err(|e| anyhow!("cannot open {}: {e}", path.display()))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        bail!("{} is not a regular file", path.display());
+    }
+    for owner in ["S-1-5-18", "S-1-5-32-544"] {
+        if file_owner_is(&file, &sid_from_string(owner)?)? {
+            return Ok(file);
+        }
+    }
+    bail!("{} belongs to another user", path.display())
+}
+
 /// Moves `from` over `to`, retrying while another process holds either file (a scan or an antivirus
 /// handle). Gives up after about ten seconds.
 pub fn move_replace(from: &Path, to: &Path) -> Result<()> {
@@ -678,6 +708,27 @@ pub fn service_pid(name: &str) -> Result<u32> {
         bail!("the helper service is not running");
     }
     Ok(status.dwProcessId)
+}
+
+/// The command line an installed service runs, or None when it is not installed.
+pub fn service_command_line(name: &str) -> Result<Option<String>> {
+    let Some(h) = open_service(name, SERVICE_QUERY_CONFIG)? else {
+        return Ok(None);
+    };
+    let mut needed = 0u32;
+    // The first call only reports the size.
+    unsafe {
+        QueryServiceConfigW(h.0, null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(last_error("QueryServiceConfigW"));
+    }
+    let mut buf = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+    let config: *mut QUERY_SERVICE_CONFIGW = buf.as_mut_ptr().cast();
+    if unsafe { QueryServiceConfigW(h.0, config, needed, &mut needed) } == 0 {
+        return Err(last_error("QueryServiceConfigW"));
+    }
+    Ok(Some(unsafe { from_wide_ptr((*config).lpBinaryPathName) }))
 }
 
 pub fn service_installed(name: &str) -> Result<bool> {
@@ -893,9 +944,9 @@ impl Drop for ProcessWatch {
     }
 }
 
-/// Runs `exe` with `args` through the "runas" verb (a UAC prompt) and waits for it. Returns its exit code.
-/// A refused prompt is reported as a cancellation.
-pub fn run_elevated_wait(exe: &Path, args: &str) -> Result<u32> {
+/// Runs `exe` with `args` through the "runas" verb (a UAC prompt) and waits for it. Returns its exit code, or
+/// None when the prompt was declined.
+pub fn run_elevated_wait(exe: &Path, args: &str) -> Result<Option<u32>> {
     let verb = wide("runas");
     let file = wide_path(exe);
     let params = wide(args);
@@ -909,7 +960,7 @@ pub fn run_elevated_wait(exe: &Path, args: &str) -> Result<u32> {
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         let code = last_error_code();
         if code == ERROR_CANCELLED {
-            bail!("cancelled by user");
+            return Ok(None);
         }
         bail!("cannot start the installer with administrator rights (Windows error {code})");
     }
@@ -924,5 +975,5 @@ pub fn run_elevated_wait(exe: &Path, args: &str) -> Result<u32> {
     if unsafe { GetExitCodeProcess(process.raw(), &mut code) } == 0 {
         return Err(last_error("GetExitCodeProcess"));
     }
-    Ok(code)
+    Ok(Some(code))
 }

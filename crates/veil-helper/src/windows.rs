@@ -2,7 +2,8 @@
 //!
 //! The app talks to the service over the named pipe `\\.\pipe\dev.veil.helper`, one JSON line per side.
 //! Installing and removing the service needs administrator rights, so the app starts `veil-helper.exe`
-//! with `--install --sid <SID>` or `--uninstall` through "runas" (one UAC prompt) and waits for it.
+//! with `--install --sid <SID>` or `--uninstall` through "runas" (one UAC prompt) and waits for it. Veil's own
+//! installer runs `--upgrade` (an installed service gets the new files, for the same user) and `--uninstall`.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -21,7 +22,7 @@ use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 
 use crate::windows_native::{self as native, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
 use crate::windows_plan::{self as plan, InstallStep, UninstallStep};
-use crate::{Request, Response, VERSION, is_current, status};
+use crate::{Request, Response, VERSION, is_current, killswitch, status};
 
 /// How long a request may take before the app gives up (the Unix client uses the same bound).
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -128,15 +129,22 @@ fn program_data_dir() -> PathBuf {
 }
 
 /// Installs (or upgrades) the service. The installer runs elevated, from the app folder, with the SID of the
-/// installing user; this call starts it with "runas" and waits for the answer.
+/// installing user; this call starts it with "runas" and waits for the answer. A declined prompt is an error,
+/// and nothing is started.
 pub fn install(helper_binary: &Path) -> Result<()> {
     if !helper_binary.exists() {
         bail!("helper binary not found at {}", helper_binary.display());
     }
     let sid = native::current_user_sid()?;
-    let code = native::run_elevated_wait(helper_binary, &format!("--install --sid {sid}"))?;
+    let Some(code) = native::run_elevated_wait(helper_binary, &format!("--install --sid {sid}"))? else {
+        bail!(
+            "Administrator permission was declined, so Veil's helper was not installed; TUN mode cannot start without it. \
+             Connect again and approve the prompt."
+        );
+    };
     if code != 0 {
-        bail!("installation failed (exit code {code})");
+        let folder = helper_binary.parent().unwrap_or(helper_binary);
+        bail!("{}", plan::install_failure(code, &folder.to_string_lossy()));
     }
     for _ in 0..(RESPONSE_TIMEOUT.as_millis() / 100) {
         if is_current(helper_binary) {
@@ -159,11 +167,53 @@ pub fn uninstall() -> Result<()> {
         }
         return Ok(());
     }
-    let code = native::run_elevated_wait(&exe, "--uninstall")?;
-    if code != 0 {
-        bail!("uninstall failed (exit code {code})");
+    match native::run_elevated_wait(&exe, "--uninstall")? {
+        Some(0) => Ok(()),
+        Some(code) => bail!("uninstall failed (exit code {code})"),
+        None => bail!("cancelled by user"),
     }
-    Ok(())
+}
+
+/// The installer refuses the folder it runs from (exit code [`plan::EXIT_UNSAFE_FOLDER`]).
+#[derive(Debug)]
+pub struct UnsafeFolder(String);
+
+impl std::fmt::Display for UnsafeFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsafeFolder {}
+
+/// `veil-helper.exe --upgrade`: run elevated by Veil's installer. Gives an installed service the files next to
+/// this one, for the user it was installed for. Without a service there is nothing to do: the first TUN
+/// connection installs it.
+pub fn upgrade_elevated() -> Result<()> {
+    let Some(bin) = native::service_command_line(plan::SERVICE_NAME)? else {
+        return Ok(());
+    };
+    let sid = plan::sid_in_bin_path(&bin).context("the installed service has an unexpected command line")?;
+    install_elevated(sid)
+}
+
+/// `veil-helper.exe --rescue`: run elevated, by hand or by veil-rescue.ps1. Opens the network whatever state the
+/// kill switch is in. The service stays installed but stopped; the next TUN connection starts it again.
+pub fn rescue_elevated() -> Result<()> {
+    if let Err(e) = native::stop_and_wait(plan::SERVICE_NAME, STOP_TIMEOUT) {
+        eprintln!("veil-helper: the service does not stop: {e:#}");
+    }
+    lift_block()
+}
+
+/// Removes the cache of "block after reboot" and everything Veil has in the Windows Filtering Platform.
+fn lift_block() -> Result<()> {
+    match std::fs::remove_file(killswitch::persist_path()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("cannot remove killswitch.json"),
+    }
+    killswitch::wfp::remove_everything().context("cannot remove the kill switch filters")
 }
 
 /// `veil-helper.exe --install --sid <SID>`: run elevated. Runs the install steps in plan order.
@@ -225,7 +275,7 @@ fn check_source_folder(dir: &Path) -> Result<()> {
             .collect()
     });
     plan::source_folder_refusal(&owner, entries.as_deref())
-        .map_err(|why| anyhow::anyhow!("refusing to install from {}: {why}", dir.display()))
+        .map_err(|why| UnsafeFolder(format!("refusing to install from {}: {why}", dir.display())).into())
 }
 
 /// The folders: the install folder inherits the admin-only ACL of Program Files; the state folders carry the
@@ -278,6 +328,13 @@ pub fn uninstall_elevated() -> Result<()> {
     for step in plan::uninstall_steps() {
         match step {
             UninstallStep::StopService => native::stop_and_wait(plan::SERVICE_NAME, STOP_TIMEOUT)?,
+            UninstallStep::LiftBlock => {
+                if let Err(e) = lift_block() {
+                    // The service can still lift the block: leave it running.
+                    let _ = native::start_service(plan::SERVICE_NAME);
+                    return Err(e);
+                }
+            }
             UninstallStep::DeleteService => native::delete_service(plan::SERVICE_NAME)?,
             UninstallStep::RemoveFiles => remove_files(&dir)?,
             UninstallStep::RemoveStateDirs => {

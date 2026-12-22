@@ -1,7 +1,8 @@
 //! Kill switch: Veil's rules keep the machine's traffic off the physical network unless a phase allows it.
 //!
-//! One backend writes the rules on each platform: [`pf`] (the macOS packet filter) or [`nft`] (Linux
-//! nftables). [`SUPPORTED`] says whether this build has one. Both render the same phases:
+//! One backend writes the rules on each platform: [`pf`] (the macOS packet filter), [`nft`] (Linux
+//! nftables) or [`wfp`] (the Windows Filtering Platform). [`SUPPORTED`] says whether this build has one.
+//! All render the same phases:
 //! - **Session**: the engine runs. The TUN device passes, and so does the helper's own root traffic:
 //!   direct connections, direct DNS and the connection to the server.
 //! - **Held**: no engine. Root DNS passes so names resolve, and, when the GitHub setting is on, root
@@ -12,7 +13,7 @@
 //! Every phase also passes loopback, DHCP, the local network and multicast, so mDNS and printer
 //! discovery work. This file holds the state machine and the parts that compile on every OS.
 //!
-//! Transitions (driven by daemon_unix.rs; the decisions are in this file):
+//! Transitions (driven by daemon.rs; the decisions are in this file):
 //! - **Start**: Boot (server addresses) → Session, two loads. The first load never leaves a gap.
 //! - **Release**, the watcher (client exit, engine death) and a failed TUN: Session → Held. Never Off.
 //! - **Stop**, the explicit request only: → Off. Also a Start without the kill switch.
@@ -20,10 +21,12 @@
 //! - **Repair**: the watchdog re-applies the same rules when the kernel's copy differs from what was loaded.
 //!
 //! A dead app, a dead engine, a dead helper or a reboot never lift the rules. Only Stop does.
-//! Open states are killed only where [`state_action`] says so (pf only: nftables keeps no states).
+//! Open states are killed only where [`state_action`] says so (pf only: nftables keeps no states, and WFP
+//! checks open connections again by itself).
 
 pub mod nft;
 pub mod pf;
+pub mod wfp;
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -34,31 +37,40 @@ use serde::{Deserialize, Serialize};
 
 pub use pf::ANCHOR;
 
-/// True where this build can enforce the kill switch: the packet filter on macOS, nftables on Linux.
-pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+/// True where this build can enforce the kill switch: the packet filter on macOS, nftables on Linux, the
+/// Windows Filtering Platform on Windows.
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));
 
 /// The backend of this platform. The facade functions below forward to it.
 #[cfg(target_os = "linux")]
 use self::nft as backend;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 use self::pf as backend;
+#[cfg(windows)]
+use self::wfp as backend;
 
-/// The rules for one block in this platform's syntax: pf on macOS, nftables on Linux.
+/// The rules for one block in this platform's syntax: pf on macOS, nftables on Linux, one line per filter
+/// on Windows (without the TUN's, which need its adapter).
 pub fn render_rules(e: &Engaged) -> String {
     #[cfg(target_os = "linux")]
     {
         nft::render_nft(e)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        wfp::canonical(&wfp::render_wfp(e, None))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         pf::render(e)
     }
 }
 
-/// Directory on the system volume where the helper keeps its generated files (root only).
+/// Directory on the system volume where the helper keeps its generated files (root only). On Windows the
+/// folder follows %ProgramData% (`windows::state_dir`).
 #[cfg(target_os = "macos")]
 pub const STATE_DIR: &str = "/Library/Application Support/dev.veil.helper";
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub const STATE_DIR: &str = "/var/lib/veil-helper";
 
 /// The cache of server addresses for "block after reboot", inside [`STATE_DIR`].
@@ -364,10 +376,10 @@ pub fn adopted_phase(kernel: &str) -> Phase {
 }
 
 /// The server endpoints the kernel's rules let through, read from the text of the rules. Each parser
-/// recognises only its own printed form, so the lines of both are collected.
+/// recognises only its own printed form, so the lines of all are collected.
 pub fn servers_in_kernel(text: &str) -> Vec<(IpAddr, u16)> {
     let mut out = pf::servers_in_anchor(text);
-    for endpoint in nft::servers_in_table(text) {
+    for endpoint in nft::servers_in_table(text).into_iter().chain(wfp::servers_in_wfp(text)) {
         if !out.contains(&endpoint) {
             out.push(endpoint);
         }
@@ -416,8 +428,59 @@ pub struct Applied {
 }
 
 /// Path of the cache file (root only).
+#[cfg(not(windows))]
 pub fn persist_path() -> String {
     format!("{STATE_DIR}/{PERSIST_FILE}")
+}
+
+/// Path of the cache file (SYSTEM and administrators only).
+#[cfg(windows)]
+pub fn persist_path() -> String {
+    crate::windows::state_dir().join(PERSIST_FILE).to_string_lossy().into_owned()
+}
+
+/// Whether the block was turned off explicitly since the machine started, so that a helper that starts
+/// again must not restore the boot block. Only Windows can tell (see `wfp::lifted_since_boot`).
+pub fn lifted_since_boot() -> bool {
+    #[cfg(windows)]
+    {
+        wfp::lifted_since_boot()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Removes a boot block whose cache is gone (deleted by hand), so that it does not come back at every start.
+/// Only Windows keeps one outside the cache. Returns whether there was one.
+pub fn remove_orphaned_boot_block() -> anyhow::Result<bool> {
+    #[cfg(windows)]
+    {
+        let found = wfp::persistent_installed()?;
+        if found {
+            wfp::set_persistent(None)?;
+        }
+        Ok(found)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
+/// While a TUN runs without the kill switch: keeps name lookups inside the tunnel (`Some`, its device), or
+/// stops doing so. Only Windows needs it, where the system asks the resolvers of every adapter.
+pub fn dns_guard(engine_tun: Option<&str>) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        wfp::dns_guard(engine_tun)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = engine_tun;
+        Ok(())
+    }
 }
 
 /// Reads the cache file as root would trust it: a regular file owned by root with mode 0600.
@@ -448,8 +511,62 @@ pub fn write_persist(file: &PersistFile) -> anyhow::Result<()> {
     write_root_file(&persist_path(), &json)
 }
 
+/// Reads the cache file as the helper would trust it: a regular file (no link) that belongs to SYSTEM or the
+/// administrators. Anything else that exists is corrupt, not absent.
+#[cfg(windows)]
+pub fn read_persist() -> Persisted {
+    use std::io::Read;
+    let path = persist_path();
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Persisted::Absent,
+        Err(_) => return Persisted::Corrupt,
+    }
+    let text = crate::windows_native::open_trusted_file(Path::new(&path)).and_then(|f| {
+        let mut text = String::new();
+        // The file holds a few addresses: anything longer is not ours.
+        f.take(1 << 20).read_to_string(&mut text)?;
+        Ok(text)
+    });
+    match text {
+        Ok(text) => parse_persist(&text),
+        Err(_) => Persisted::Corrupt,
+    }
+}
+
+/// Writes the cache file and arms the filters that hold the block from the next start (see [`wfp`]). When the
+/// filters cannot be set, the previous file (or none) is put back, so both always say the same.
+#[cfg(windows)]
+pub fn write_persist(file: &PersistFile) -> anyhow::Result<()> {
+    let path = persist_path();
+    let previous = std::fs::read(&path).ok();
+    write_protected_file(&path, &serde_json::to_vec(file)?)?;
+    if let Err(e) = wfp::set_persistent(Some(&file.endpoints())) {
+        let _ = match previous {
+            Some(old) => write_protected_file(&path, &old),
+            None => std::fs::remove_file(&path).map_err(Into::into),
+        };
+        return Err(e.context("arm the block after reboot"));
+    }
+    Ok(())
+}
+
+/// Replaces a file in the helper's protected state folder in one step. The folder's access list, which the
+/// file inherits, keeps everyone but SYSTEM and the administrators out.
+#[cfg(windows)]
+fn write_protected_file(path: &str, content: &[u8]) -> anyhow::Result<()> {
+    let state = crate::windows::state_dir();
+    crate::windows_native::ensure_protected_dir(&state, crate::windows_plan::STATE_DIR_SDDL)?;
+    let tmp = format!("{path}.tmp");
+    std::fs::write(&tmp, content).with_context(|| format!("write {tmp}"))?;
+    crate::windows_native::move_replace(Path::new(&tmp), Path::new(path))
+}
+
 /// Removes the cache file (disarms "block after reboot"). A missing file is not an error.
 pub fn remove_persist() -> anyhow::Result<()> {
+    // The filters first: a file without them only blocks less than it says, never the other way round.
+    #[cfg(windows)]
+    wfp::set_persistent(None).context("disarm the block after reboot")?;
     match std::fs::remove_file(persist_path()) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -459,7 +576,6 @@ pub fn remove_persist() -> anyhow::Result<()> {
 
 /// Rewrites the cache with new endpoints, keeping its bundle, when the setting is armed.
 /// Returns whether it was armed.
-#[cfg(unix)]
 pub fn refresh_persist(endpoints: &[(IpAddr, u16)]) -> anyhow::Result<bool> {
     let Persisted::Armed(old) = read_persist() else { return Ok(false) };
     let file = PersistFile::from_endpoints(endpoints, old.bundle).context("no endpoints to remember")?;
@@ -485,6 +601,9 @@ mod tests {
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
     }
+
+    /// An absolute path of an installed app on the system the tests run on.
+    const BUNDLE: &str = if cfg!(windows) { "C:/Program Files/Veil/veil-app.exe" } else { "/Applications/Veil.app" };
 
     fn engaged(phase: Phase, servers: Vec<(IpAddr, u16)>) -> Engaged {
         Engaged::new(phase, servers, None, Vec::new())
@@ -603,12 +722,12 @@ mod tests {
 
     #[test]
     fn persist_file_round_trips_and_has_only_ips() {
-        let f = PersistFile::from_endpoints(&[(ip("203.0.113.7"), 443), (ip("2001:db8::7"), 443)], "/Applications/Veil.app".into())
+        let f = PersistFile::from_endpoints(&[(ip("203.0.113.7"), 443), (ip("2001:db8::7"), 443)], BUNDLE.into())
             .unwrap();
         let json = serde_json::to_string(&f).unwrap();
         assert_eq!(
             json,
-            r#"{"ips":["203.0.113.7","2001:db8::7"],"port":443,"bundle":"/Applications/Veil.app"}"#
+            format!(r#"{{"ips":["203.0.113.7","2001:db8::7"],"port":443,"bundle":"{BUNDLE}"}}"#)
         );
         assert_eq!(parse_persist(&json), Persisted::Armed(f.clone()));
         assert_eq!(f.endpoints(), vec![(ip("203.0.113.7"), 443), (ip("2001:db8::7"), 443)]);
@@ -619,18 +738,19 @@ mod tests {
 
     #[test]
     fn corrupt_persist_files_are_corrupt_not_absent() {
-        let good = r#"{"ips":["203.0.113.7"],"port":443,"bundle":"/Applications/Veil.app"}"#;
-        assert!(matches!(parse_persist(good), Persisted::Armed(_)));
+        let good = r#"{"ips":["203.0.113.7"],"port":443,"bundle":"BUNDLE"}"#;
+        assert!(matches!(parse_persist(&good.replace("BUNDLE", BUNDLE)), Persisted::Armed(_)));
         for bad in [
             "",
             "not json",
-            r#"{"ips":[],"port":443,"bundle":"/Applications/Veil.app"}"#,
-            r#"{"ips":["198.18.0.2"],"port":443,"bundle":"/Applications/Veil.app"}"#,
-            r#"{"ips":["203.0.113.7"],"port":0,"bundle":"/Applications/Veil.app"}"#,
+            r#"{"ips":[],"port":443,"bundle":"BUNDLE"}"#,
+            r#"{"ips":["198.18.0.2"],"port":443,"bundle":"BUNDLE"}"#,
+            r#"{"ips":["203.0.113.7"],"port":0,"bundle":"BUNDLE"}"#,
             r#"{"ips":["203.0.113.7"],"port":443,"bundle":"Veil.app"}"#,
-            r#"{"ips":["vpn.example.com"],"port":443,"bundle":"/Applications/Veil.app"}"#,
-            r#"{"ips":["203.0.113.7"],"bundle":"/Applications/Veil.app"}"#,
+            r#"{"ips":["vpn.example.com"],"port":443,"bundle":"BUNDLE"}"#,
+            r#"{"ips":["203.0.113.7"],"bundle":"BUNDLE"}"#,
         ] {
+            let bad = &bad.replace("BUNDLE", BUNDLE);
             assert_eq!(parse_persist(bad), Persisted::Corrupt, "{bad}");
         }
     }
@@ -640,7 +760,7 @@ mod tests {
         let armed = Persisted::Armed(PersistFile {
             ips: vec![ip("203.0.113.7")],
             port: 443,
-            bundle: "/Applications/Veil.app".into(),
+            bundle: BUNDLE.into(),
         });
         let server = vec![(ip("203.0.113.7"), 443)];
         let anchor = "pass out quick inet proto { tcp udp } to 198.51.100.9 port 443 keep state\n";
@@ -702,6 +822,8 @@ mod tests {
         assert_eq!(persist_path(), "/var/lib/veil-helper/killswitch.json");
         #[cfg(target_os = "macos")]
         assert_eq!(persist_path(), "/Library/Application Support/dev.veil.helper/killswitch.json");
-        assert_eq!(SUPPORTED, cfg!(any(target_os = "macos", target_os = "linux")));
+        #[cfg(windows)]
+        assert!(persist_path().ends_with(r"\Veil\helper\killswitch.json"), "{}", persist_path());
+        assert_eq!(SUPPORTED, cfg!(any(target_os = "macos", target_os = "linux", windows)));
     }
 }

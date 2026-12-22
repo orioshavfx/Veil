@@ -1,10 +1,11 @@
 //! Privileged helper for TUN mode: protocol, client and installer.
 //!
-//! The helper runs as root under launchd and accepts JSON-line requests on a
-//! Unix socket, only from the user it was installed for.
+//! The helper runs as root under launchd or systemd, or as a Windows service, and accepts JSON-line requests
+//! on a Unix socket or a named pipe, only from the user it was installed for.
 
 use std::path::{Path, PathBuf};
 
+pub mod daemon;
 pub mod github;
 pub mod killswitch;
 
@@ -30,7 +31,8 @@ pub enum Request {
         /// Bring the tunnel up already on standby (the kill switch before the first connect).
         #[serde(default)]
         standby: bool,
-        /// Kill switch on: pf blocks everything except the VPN server and the TUN device, and
+        /// Kill switch on: the system's packet filter (pf, nftables, WFP) blocks everything except the VPN
+        /// server and the TUN device, and
         /// the block survives the session dying. Lifted only by [`Request::Stop`].
         #[serde(default)]
         killswitch: bool,
@@ -133,7 +135,7 @@ pub enum Response {
     Error { message: String },
 }
 
-/// Prefix of the daemon's answer to a request it cannot parse (see `daemon_unix`).
+/// Prefix of the daemon's answer to a request it cannot parse (see `daemon_unix` and `daemon_windows`).
 pub const BAD_REQUEST: &str = "bad request:";
 
 /// The helper's `Error` message as the app shows it. The app reinstalls a helper that is not
@@ -144,7 +146,7 @@ pub fn error_text(message: &str) -> String {
     if message.starts_with(BAD_REQUEST) {
         format!(
             "The installed TUN helper belongs to a different version of Veil and did not understand the request. \
-             Disconnect and connect again to reinstall it (macOS asks for an administrator password). ({message})"
+             Disconnect and connect again to reinstall it (the system asks for administrator permission). ({message})"
         )
     } else {
         message.to_string()
@@ -187,7 +189,9 @@ pub mod windows_plan;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{call, install, install_elevated, uninstall, uninstall_elevated};
+pub use windows::{
+    UnsafeFolder, call, install, install_elevated, rescue_elevated, uninstall, uninstall_elevated, upgrade_elevated,
+};
 /// Win32 wrappers for the Windows helper (security, service control, files, the registry).
 #[cfg(windows)]
 pub mod windows_native;
@@ -217,7 +221,7 @@ mod tests {
 
     #[test]
     fn unknown_requests_get_an_explained_error() {
-        // What an older helper does with a request it does not know (daemon_unix): it
+        // What an older helper does with a request it does not know: it
         // answers with an error, and the app turns that into advice.
         let e = serde_json::from_str::<Request>(r#"{"cmd":"something_newer","x":1}"#).unwrap_err();
         let answer = format!("{BAD_REQUEST} {e}");
