@@ -34,6 +34,9 @@ pub enum Request {
         /// the block survives the session dying. Lifted only by [`Request::Stop`].
         #[serde(default)]
         killswitch: bool,
+        /// Also let Tailscale's addresses through on utun devices (macOS kill switch).
+        #[serde(default)]
+        tailscale: bool,
     },
     /// Switch server and/or rules of the running session without restarting TUN.
     Update {

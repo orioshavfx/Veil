@@ -213,6 +213,10 @@ function render() {
   $('keep-block-row').hidden = !optionsShown;
   $('keep-block-desc').hidden = !optionsShown;
   $('keep-block-on-quit').checked = Boolean(s.keep_block_on_quit);
+  const tailscaleShown = optionsShown && s.platform === 'macos';
+  $('allow-tailscale-row').hidden = !tailscaleShown;
+  $('allow-tailscale-desc').hidden = !tailscaleShown;
+  $('allow-tailscale').checked = Boolean(s.allow_tailscale);
   $('block-after-reboot-row').hidden = !optionsShown;
   $('block-after-reboot-desc').hidden = !optionsShown;
   $('block-after-reboot').checked = Boolean(s.block_after_reboot);
@@ -762,6 +766,13 @@ $('check-updates').onchange = (e) => {
 $('keep-block-on-quit').onchange = (e) => {
   const enabled = e.target.checked;
   call('set_keep_block_on_quit', { enabled }).catch(() => { e.target.checked = !enabled; });
+};
+
+// Changing it restarts a running tunnel, so it waits its turn like the other rule changes.
+$('allow-tailscale').onchange = (e) => {
+  const enabled = e.target.checked;
+  if (busy) { e.target.checked = !enabled; return; }
+  action(null, () => call('set_allow_tailscale', { enabled })).catch(() => {});
 };
 
 $('hide-dock-icon').onchange = (e) => {

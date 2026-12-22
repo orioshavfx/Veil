@@ -182,7 +182,7 @@ fn forget_endpoints(s: &mut State) {
 /// The rules for `block` with its servers replaced by `list`. Phase, gateway and GitHub addresses
 /// stay as they are (as `Engaged::new` keeps them for the phase).
 fn reconnect_block(block: &Engaged, list: Vec<(IpAddr, u16)>, github: &[IpAddr]) -> Engaged {
-    Engaged::new(block.phase.clone(), list, block.gateway, github.to_vec())
+    Engaged::new(block.phase.clone(), list, block.gateway, github.to_vec()).with_tailscale(block.tailscale)
 }
 
 /// The physical gateway if the default route is not the TUN's right now, otherwise the last one seen.
@@ -1295,7 +1295,7 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                 }
             }
         }
-        Request::Start { server, routing, geo_dir, mixed_port, routes, standby, killswitch } => {
+        Request::Start { server, routing, geo_dir, mixed_port, routes, standby, killswitch, tailscale } => {
             let server: ServerConfig = *server;
             let geo_dir = match stage_geo(geo_dir, uid).await {
                 Ok(d) => d,
@@ -1399,7 +1399,8 @@ async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Res
                             endpoints.list.clone(),
                             gateway,
                             Vec::new(),
-                        );
+                        )
+                        .with_tailscale(tailscale);
                         if let Err(e) = engage(&mut s, next).await {
                             stop(&mut s).await;
                             return Response::Error {

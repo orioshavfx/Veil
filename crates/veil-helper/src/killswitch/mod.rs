@@ -117,6 +117,8 @@ pub enum Allow {
     RootDns,
     /// A GitHub address for root TCP/443 (Held only, and only with the GitHub setting on).
     Github(IpAddr),
+    /// Tailscale's own addresses on a utun device (Session only, and only with the setting on).
+    Tailscale,
 }
 
 /// The rules of one block, and the anchor as pf reported it after they were loaded.
@@ -128,6 +130,8 @@ pub struct Engaged {
     pub gateway: Option<Ipv4Addr>,
     /// GitHub addresses for root TCP/443. Empty unless the phase is Held.
     pub github: Vec<IpAddr>,
+    /// The "Allow Tailscale" setting (Session only, pf only).
+    pub tailscale: bool,
     /// The anchor as pf reported it right after the rules were loaded. The watchdog compares
     /// the live anchor with this text. Empty until the rules are loaded.
     pub loaded: String,
@@ -137,7 +141,13 @@ impl Engaged {
     /// A block with these rules. `github` is kept only for the Held phase.
     pub fn new(phase: Phase, servers: Vec<(IpAddr, u16)>, gateway: Option<Ipv4Addr>, github: Vec<IpAddr>) -> Self {
         let github = if phase == Phase::Held { github } else { Vec::new() };
-        Self { phase, servers, gateway, github, loaded: String::new() }
+        Self { phase, servers, gateway, github, tailscale: false, loaded: String::new() }
+    }
+
+    /// The same rules with Tailscale's addresses allowed. Ignored outside a session.
+    pub fn with_tailscale(mut self, on: bool) -> Self {
+        self.tailscale = on && matches!(self.phase, Phase::Session { .. });
+        self
     }
 
     /// The items these rules let through.
@@ -151,6 +161,9 @@ impl Engaged {
             Phase::Session { tun } => {
                 set.insert(Allow::Tun(tun.clone()));
                 set.insert(Allow::RootAll);
+                if self.tailscale {
+                    set.insert(Allow::Tailscale);
+                }
             }
             Phase::Held => {
                 set.insert(Allow::RootDns);
@@ -215,7 +228,7 @@ pub fn state_action(old: Option<&BTreeSet<Allow>>, new: &BTreeSet<Allow>) -> Sta
     if removed.is_empty() {
         return StateAction::Keep;
     }
-    if removed.iter().any(|a| matches!(a, Allow::Tun(_) | Allow::RootAll | Allow::RootDns)) {
+    if removed.iter().any(|a| matches!(a, Allow::Tun(_) | Allow::RootAll | Allow::RootDns | Allow::Tailscale)) {
         return StateAction::FlushAll;
     }
     let still_allowed: BTreeSet<IpAddr> = new.iter().filter_map(host_of).collect();
@@ -230,7 +243,7 @@ fn host_of(a: &Allow) -> Option<IpAddr> {
     match a {
         Allow::Endpoint(ip, _) | Allow::Github(ip) => Some(*ip),
         Allow::Gateway(gw) => Some(IpAddr::V4(*gw)),
-        Allow::Tun(_) | Allow::RootAll | Allow::RootDns => None,
+        Allow::Tun(_) | Allow::RootAll | Allow::RootDns | Allow::Tailscale => None,
     }
 }
 

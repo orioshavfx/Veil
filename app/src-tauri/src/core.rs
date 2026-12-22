@@ -102,6 +102,8 @@ pub struct UiState {
     updates_direct: bool,
     /// macOS: the Dock icon is hidden (Veil lives in the menu bar).
     hide_dock_icon: bool,
+    /// Kill switch (macOS): Tailscale's addresses are let through.
+    allow_tailscale: bool,
     /// Whether the Dock icon option exists on this platform (macOS only).
     dock_icon_available: bool,
     /// Connected, but the server does not answer: the tunnel is stalled (TUN only).
@@ -281,6 +283,7 @@ impl Core {
             block_after_reboot: self.state.settings.block_after_reboot,
             updates_direct: self.state.settings.updates_direct,
             hide_dock_icon: self.state.settings.hide_dock_icon,
+            allow_tailscale: self.state.settings.allow_tailscale,
             dock_icon_available: DOCK_ICON_AVAILABLE,
             error: self.last_error.clone(),
             port: self.state.settings.mixed_port,
@@ -664,6 +667,25 @@ impl Core {
         Ok(())
     }
 
+    /// Settings → Kill switch: "Allow Tailscale". The rules are set at the start of a tunnel, so a
+    /// running one (connected or on standby) is replaced, with no gap in the block.
+    pub async fn set_allow_tailscale(&mut self, on: bool) -> Result<()> {
+        if self.state.settings.allow_tailscale == on {
+            return Ok(());
+        }
+        self.state.settings.allow_tailscale = on;
+        self.save()?;
+        if !matches!(self.conn, Some(Conn::Tun)) || !self.kill_switch_enforced() {
+            return Ok(());
+        }
+        if !self.standby {
+            return self.replace_tun_session().await;
+        }
+        self.drop_tun_locally();
+        self.start_in_standby().await;
+        Ok(())
+    }
+
     /// Settings → Startup: connect as soon as the app opens.
     pub fn set_auto_connect(&mut self, on: bool) -> Result<()> {
         self.state.settings.auto_connect = on;
@@ -933,6 +955,7 @@ impl Core {
                         routes: veil_helper::TunRoutes::All,
                         standby: false,
                         killswitch: self.standby_allowed(),
+                        tailscale: self.state.settings.allow_tailscale,
                     };
                     tokio::task::spawn_blocking(move || veil_helper::call(&req)).await??;
                     self.conn = Some(Conn::Tun);
@@ -957,6 +980,7 @@ impl Core {
                         routes: veil_helper::TunRoutes::All,
                         standby: false,
                         killswitch: self.standby_allowed(),
+                        tailscale: self.state.settings.allow_tailscale,
                     };
                     tokio::task::spawn_blocking(move || veil_helper::call(&req)).await??;
                     self.conn = Some(Conn::Tun);
@@ -1006,6 +1030,7 @@ impl Core {
             routes: veil_helper::TunRoutes::All,
             standby: true,
             killswitch: true,
+            tailscale: self.state.settings.allow_tailscale,
         };
         let r = tokio::task::spawn_blocking(move || helper_ok(veil_helper::call(&req)?))
             .await

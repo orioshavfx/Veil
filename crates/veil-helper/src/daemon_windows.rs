@@ -433,6 +433,7 @@ async fn handle(req: Request, shared: &Shared, sid: &str, client_pid: u32) -> Re
             routes,
             standby,
             killswitch,
+            tailscale: _,
         } => {
             if killswitch {
                 return error(NOT_AVAILABLE);

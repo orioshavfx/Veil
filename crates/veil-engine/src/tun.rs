@@ -109,10 +109,14 @@ fn physical_net() -> Result<(String, Bypass, Vec<IpAddr>)> {
     Ok((phys, Bypass { if_index, dns }, sys))
 }
 
-/// System DNS servers usable directly: not loopback and not our own TUN resolver.
+/// Tailscale's resolver answers only on Tailscale's own device, never on the physical one.
+const TAILSCALE_DNS: [&str; 2] = ["100.100.100.100", "fd7a:115c:a1e0::53"];
+
+/// System DNS servers usable directly: not loopback, not our own TUN resolver, not Tailscale's.
 fn filter_system_dns(sys: Vec<IpAddr>) -> Vec<IpAddr> {
     sys.into_iter()
         .filter(|ip| !ip.is_loopback() && !FakeIp::is_fake(*ip) && *ip != IpAddr::V4(DNS_ADDR))
+        .filter(|ip| !TAILSCALE_DNS.iter().any(|t| t.parse::<IpAddr>().is_ok_and(|t| t == *ip)))
         .collect()
 }
 
@@ -1205,6 +1209,8 @@ mod tests {
 
     #[test]
     fn system_dns_filtering_and_fallbacks() {
+        let ts = filter_system_dns(vec![ip("100.100.100.100"), ip("fd7a:115c:a1e0::53"), ip("100.64.0.1")]);
+        assert_eq!(ts, vec![ip("100.64.0.1")], "only Tailscale's resolver is dropped");
         let sys = filter_system_dns(vec![ip("127.0.0.1"), IpAddr::V4(DNS_ADDR), ip("198.18.0.9"), ip("192.168.1.1")]);
         assert_eq!(sys, vec![ip("192.168.1.1")]);
         assert_eq!(with_fallbacks(&sys), vec![ip("192.168.1.1"), ip("77.88.8.8"), ip("1.1.1.1"), ip("8.8.8.8")]);

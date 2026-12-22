@@ -159,6 +159,12 @@ async fn set_keep_block_on_quit(core: CoreState<'_>, enabled: bool) -> Result<()
     core.lock().await.set_keep_block_on_quit(enabled).map_err(msg)
 }
 
+/// Settings → Kill switch: "Allow Tailscale" (macOS).
+#[tauri::command]
+async fn set_allow_tailscale(core: CoreState<'_>, enabled: bool) -> Result<(), String> {
+    core.lock().await.set_allow_tailscale(enabled).await.map_err(msg)
+}
+
 /// Settings → General: hide the Dock icon (macOS). Stored first, then applied to the running app.
 #[tauri::command]
 async fn set_hide_dock_icon(app: AppHandle, core: CoreState<'_>, enabled: bool) -> Result<(), String> {
@@ -747,6 +753,7 @@ fn main() {
             set_block_after_reboot,
             set_updates_direct,
             set_hide_dock_icon,
+            set_allow_tailscale,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

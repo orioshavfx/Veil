@@ -61,6 +61,10 @@ pub struct Settings {
     /// opens from the tray. Off by default. Applied at startup and when the setting changes.
     #[serde(default)]
     pub hide_dock_icon: bool,
+    /// macOS kill switch: also let Tailscale's addresses through on its utun device.
+    /// Off by default.
+    #[serde(default)]
+    pub allow_tailscale: bool,
 }
 
 fn default_true() -> bool {
@@ -87,6 +91,7 @@ impl Default for Settings {
             block_after_reboot: false,
             updates_direct: false,
             hide_dock_icon: false,
+            allow_tailscale: false,
         }
     }
 }

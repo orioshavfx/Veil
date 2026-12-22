@@ -59,6 +59,9 @@ pub fn render(e: &Engaged) -> String {
                 r.push_str(&format!("pass out quick on {tun} all keep state\n"));
                 r.push_str(&format!("pass in quick on {tun} all keep state\n"));
             }
+            if e.tailscale {
+                push_tailscale(&mut r);
+            }
             r.push_str("pass out quick proto { tcp udp } all user 0 keep state\n");
         }
         Phase::Held => {
@@ -71,6 +74,27 @@ pub fn render(e: &Engaged) -> String {
     }
     r.push_str("block drop quick all\n");
     r
+}
+
+/// Tailscale's address ranges. 100.64.0.0/10 is also used by carriers for NAT, so these rules
+/// name utun devices only: nothing here can leave through Wi-Fi or Ethernet.
+const TAILSCALE_V4: &str = "100.64.0.0/10";
+const TAILSCALE_V6: &str = "fd7a:115c:a1e0::/48";
+/// Tailscale's DNS. It forwards questions outside the tunnel as root, so it stays blocked.
+const TAILSCALE_DNS: [(&str, &str); 2] = [("inet", "100.100.100.100"), ("inet6", "fd7a:115c:a1e0::53")];
+
+/// "Allow Tailscale": traffic between two Tailscale addresses on a utun device, both ways.
+/// The utun number changes between connects, so all of them are named.
+fn push_tailscale(r: &mut String) {
+    for (family, dns) in TAILSCALE_DNS {
+        r.push_str(&format!("block drop out quick {family} proto {{ tcp udp }} to {dns} port 53\n"));
+    }
+    let utuns: Vec<String> = (0..64).map(|n| format!("utun{n}")).collect();
+    let utuns = utuns.join(" ");
+    for (family, net) in [("inet", TAILSCALE_V4), ("inet6", TAILSCALE_V6)] {
+        r.push_str(&format!("pass out quick on {{ {utuns} }} {family} from {net} to {net} keep state\n"));
+        r.push_str(&format!("pass in quick on {{ {utuns} }} {family} from {net} to {net} keep state\n"));
+    }
 }
 
 /// The reference that makes pf evaluate our anchor before Apple's, in the main ruleset.
@@ -126,7 +150,7 @@ pub fn servers_in_anchor(text: &str) -> Vec<(IpAddr, u16)> {
         // pf may print the braces as written or split them into one rule per protocol.
         let is_server_line = line.contains("proto { tcp udp }") || line.contains("proto tcp") || line.contains("proto udp");
         // DHCP rules constrain the source port; the server rules do not.
-        if !is_server_line || line.contains(" user ") || line.contains("from any port") {
+        if !is_server_line || !line.trim_start().starts_with("pass") || line.contains(" user ") || line.contains("from any port") {
             continue;
         }
         let toks: Vec<&str> = line.split_whitespace().collect();
@@ -384,6 +408,33 @@ mod tests {
 
     fn engaged(phase: Phase, servers: Vec<(IpAddr, u16)>) -> Engaged {
         Engaged::new(phase, servers, None, Vec::new())
+    }
+
+    #[test]
+    fn tailscale_is_off_by_default_and_session_only() {
+        let session = engaged(Phase::Session { tun: "utun4".into() }, vec![]);
+        assert!(!render(&session).contains("100.64.0.0/10"));
+        let held = engaged(Phase::Held, vec![]).with_tailscale(true);
+        assert!(!render(&held).contains("100.64.0.0/10"));
+        let boot = engaged(Phase::Boot, vec![]).with_tailscale(true);
+        assert!(!render(&boot).contains("100.64.0.0/10"));
+    }
+
+    #[test]
+    fn tailscale_rules_stay_on_utun_and_keep_its_dns_blocked() {
+        let e = engaged(Phase::Session { tun: "utun4".into() }, vec![]).with_tailscale(true);
+        let r = render(&e);
+        for line in r.lines().filter(|l| l.contains("100.64.0.0/10") || l.contains("fd7a:115c:a1e0::/48")) {
+            assert!(line.contains(" on { utun0 "), "{line}");
+            assert!(line.contains("from 100.64.0.0/10 to 100.64.0.0/10") || line.contains("from fd7a:115c:a1e0::/48 to fd7a:115c:a1e0::/48"), "{line}");
+        }
+        let dns = r.find("to 100.100.100.100 port 53").unwrap();
+        assert!(dns < r.find("from 100.64.0.0/10").unwrap(), "the DNS block must come first");
+        assert!(r.trim_end().ends_with("block drop quick all"));
+        // A block line is never mistaken for a server when the rules are read back.
+        let printed = "block drop out quick inet proto udp from any to 100.100.100.100 port = 53\n";
+        assert!(servers_in_anchor(printed).is_empty());
+        assert!(servers_in_anchor(&r).is_empty());
     }
 
     #[test]

@@ -32,6 +32,7 @@
     "allow-set-keep-block-on-quit",
     "allow-set-block-after-reboot",
     "allow-set-updates-direct",
-    "allow-set-hide-dock-icon"
+    "allow-set-hide-dock-icon",
+    "allow-set-allow-tailscale"
   ]
 }

@@ -67,6 +67,11 @@
         <span>Keep the block when Veil quits</span>
       </label>
       <p class="desc" id="keep-block-desc" hidden>Quitting then leaves the block in place: no internet until Veil starts again and you connect. Local network and printers keep working.</p>
+      <label class="check" id="allow-tailscale-row" hidden>
+        <input type="checkbox" id="allow-tailscale">
+        <span>Allow Tailscale</span>
+      </label>
+      <p class="desc" id="allow-tailscale-desc" hidden>Lets your Tailscale devices through the block, by address (100.x.x.x). Turn off “Use Tailscale DNS settings” in Tailscale: its DNS stays blocked. Everything else stays blocked.</p>
       <label class="check" id="block-after-reboot-row" hidden>
         <input type="checkbox" id="block-after-reboot">
         <span>Block after reboot</span>

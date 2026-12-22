@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.1-beta.1
+
+A test build for macOS only.
+
+### Added
+
+- Kill switch on macOS: “Allow Tailscale” (off by default) lets Tailscale's own addresses through on its utun device. Tailscale's DNS stays blocked, so turn “Use Tailscale DNS settings” off.
+
+### Fixed
+
+- Tailscale's resolver is no longer used for direct lookups over Wi-Fi or Ethernet, where it cannot be reached.
+
 ## 2.0.0
 
 The first stable release of the 2.0 line. macOS is the platform this release is for. The Linux and Windows builds are not part of this release.
