@@ -429,11 +429,7 @@ fn tray_menu(app: &AppHandle, info: &TrayInfo) -> tauri::Result<Menu<tauri::Wry>
     let sep_b = PredefinedMenuItem::separator(app)?;
     let sep_c = PredefinedMenuItem::separator(app)?;
     let sep_d = PredefinedMenuItem::separator(app)?;
-    let mut items: Vec<&dyn IsMenuItem<tauri::Wry>> = Vec::new();
-    items.push(&header);
-    items.push(&proto);
-    items.push(&preset);
-    items.push(&sep_a);
+    let mut items: Vec<&dyn IsMenuItem<tauri::Wry>> = vec![&header, &proto, &preset, &sep_a];
     if let Some(item) = &reconnect {
         items.push(item);
     }
