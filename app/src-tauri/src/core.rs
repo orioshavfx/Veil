@@ -1878,6 +1878,7 @@ impl Core {
 /// - Q `quit` with the kill switch enforced, "keep block on quit" off and nothing connected: an
 ///   explicit quit;
 /// - L4 `tun_lost` with the kill switch off: no standby wanted any more.
+///
 /// Nothing else sends `Stop` (see `disconnect`). The update path never lifts (path R), and neither
 /// does "keep block on quit" (`Release`, see `quit`) or the boot block settings (`Persist`).
 #[cfg(not(windows))]
