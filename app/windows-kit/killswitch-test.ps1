@@ -194,8 +194,11 @@ try {
     if (-not $gatewayAnswers) { Log '  (the router does not answer pings: the local network is not checked)' }
 
     Log 'Helper service'
-    $p = Start-Process -FilePath $helper -ArgumentList '--install', '--sid', $sid -Wait -PassThru -WindowStyle Hidden
-    Check 'the service is installed' ($p.ExitCode -eq 0) "exit code $($p.ExitCode)"
+    # The helper explains a failure on stderr: keep it for the report.
+    $errFile = Join-Path $geo 'install-error.txt'
+    $p = Start-Process -FilePath $helper -ArgumentList '--install', '--sid', $sid -Wait -PassThru -NoNewWindow -RedirectStandardError $errFile
+    $why = if (Test-Path -LiteralPath $errFile) { (Get-Content -LiteralPath $errFile -Raw) } else { '' }
+    Check 'the service is installed' ($p.ExitCode -eq 0) "exit code $($p.ExitCode) $why"
     if ($p.ExitCode -ne 0) { throw 'no helper service, nothing else can be checked' }
     Wait-For 'and answers' { (Get-Status).result -eq 'status' } 15
 

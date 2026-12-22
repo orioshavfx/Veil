@@ -1285,7 +1285,8 @@ mod tests {
     /// The rescue script deletes by key, without this code: its keys must be these.
     #[test]
     fn the_rescue_script_knows_every_key() {
-        let script = include_str!("../../../../app/windows-kit/veil-rescue.ps1");
+        // A Windows checkout may turn the line ends into CRLF.
+        let script = include_str!("../../../../app/windows-kit/veil-rescue.ps1").replace("\r\n", "\n");
         let guid = |v: u128| {
             let h = format!("{v:032x}");
             format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
