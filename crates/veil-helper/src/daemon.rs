@@ -1013,22 +1013,11 @@ pub async fn handle(req: Request, shared: &Shared, client: Client) -> Response {
                 Ok(w) => w,
                 Err(e) => return Response::Error { message: format!("cannot watch the client: {e:#}") },
             };
-            let geo_dir = match shared.on_host(move |h| h.stage_geo(&geo_dir, client)).await {
-                Ok(d) => d,
-                Err(e) => {
-                    return Response::Error {
-                        message: format!("{e:#}"),
-                    };
-                }
-            };
-            let dns_backup = match shared.on_host(|h| h.dns_backup_path()).await {
-                Ok(p) => p,
-                Err(e) => {
-                    return Response::Error {
-                        message: format!("{e:#}"),
-                    };
-                }
-            };
+            // What the engine needs from disk. A failure is reported only after the kill switch rules are
+            // in place: an early return here would leave the network open with the switch on.
+            let geo_dir = shared.on_host(move |h| h.stage_geo(&geo_dir, client)).await;
+            let dns_backup = shared.on_host(|h| h.dns_backup_path()).await;
+            let prepared = geo_dir.and_then(|g| Ok((g, dns_backup?)));
             if killswitch && !killswitch::SUPPORTED {
                 tracing::warn!("kill switch requested on a platform without a packet filter");
             }
@@ -1047,6 +1036,12 @@ pub async fn handle(req: Request, shared: &Shared, client: Client) -> Response {
             } else {
                 None
             };
+            // Without the kill switch nothing changes on failure: a running session stays.
+            if !kill && let Err(e) = &prepared {
+                return Response::Error {
+                    message: format!("{e:#}"),
+                };
+            }
             let gateway = if kill {
                 gateway_now(shared).await
             } else {
@@ -1075,6 +1070,15 @@ pub async fn handle(req: Request, shared: &Shared, client: Client) -> Response {
                 }
             }
             stop(&mut s).await;
+            let (geo_dir, dns_backup) = match prepared {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!("TUN not started, kill switch keeps blocking: {e:#}");
+                    return Response::Error {
+                        message: format!("{e:#}"),
+                    };
+                }
+            };
             let config = EngineConfig {
                 listen: SocketAddr::from(([127, 0, 0, 1], mixed_port)),
                 server: server.clone(),

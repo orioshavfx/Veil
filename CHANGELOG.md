@@ -5,6 +5,13 @@
 Linux and Windows catch up with the macOS release. Neither was tested on a user's machine yet: this goes out as
 a prerelease first.
 
+### Fixed
+
+- Windows: TUN mode could take all memory and CPU: multicast and broadcast went around in a loop through the
+  tunnel. They are no longer relayed.
+- Windows: TUN mode did not start when the Administrators group owned the data folder.
+- A TUN start that failed on the data folder returned before the kill switch was engaged.
+
 ### Added
 
 - Windows: the kill switch, with the same states as on macOS (session, held, boot), "Keep the block when Veil

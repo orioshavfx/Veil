@@ -310,6 +310,15 @@ fn canonical(p: &Path) -> std::io::Result<PathBuf> {
     Ok(PathBuf::from(plan::strip_verbatim(&c.to_string_lossy())))
 }
 
+/// Who may own the geo folder and files: the installing user, or the Administrators group, which Windows makes
+/// the owner of what an elevated process creates. Only an administrator can set that owner.
+fn geo_owners(sid: &str) -> Result<[native::Sid; 2]> {
+    Ok([
+        native::sid_from_string(sid)?,
+        native::sid_from_string("S-1-5-32-544")?,
+    ])
+}
+
 /// The client chooses where root reads geoip/geosite from, so accept only a folder inside the installing user's
 /// profile, reached without links, and owned by that user.
 fn check_geo_dir(dir: &Path, sid: &str) -> Result<PathBuf> {
@@ -329,8 +338,11 @@ fn check_geo_dir(dir: &Path, sid: &str) -> Result<PathBuf> {
         }
         native::reject_reparse(ancestor)?;
     }
-    let owner = native::sid_from_string(sid)?;
-    if !native::path_owner_is(&canon, &owner)? {
+    let mut owned = false;
+    for owner in geo_owners(sid)? {
+        owned |= native::path_owner_is(&canon, &owner)?;
+    }
+    if !owned {
         bail!("geo dir {} is not owned by the client", canon.display());
     }
     Ok(canon)
@@ -346,7 +358,7 @@ fn geo_stage_dir() -> Result<PathBuf> {
 /// Copies one geo file into `dst` without trusting any path: the source is opened without following links,
 /// checked on that handle (a regular file, owned by the client, within the size limit) and copied through a
 /// temporary file that replaces the old copy in one move. A missing source removes a stale copy.
-fn copy_geo_file(src_dir: &Path, dst_dir: &Path, name: &str, owner: &native::Sid) -> Result<()> {
+fn copy_geo_file(src_dir: &Path, dst_dir: &Path, name: &str, owners: &[native::Sid]) -> Result<()> {
     use std::io::Read;
     use std::os::windows::fs::MetadataExt;
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -375,7 +387,11 @@ fn copy_geo_file(src_dir: &Path, dst_dir: &Path, name: &str, owner: &native::Sid
     if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         bail!("{} is not a regular file", src.display());
     }
-    if !native::file_owner_is(&input, owner)? {
+    let mut owned = false;
+    for owner in owners {
+        owned |= native::file_owner_is(&input, owner)?;
+    }
+    if !owned {
         bail!("{} is not owned by the client", src.display());
     }
     if meta.len() > GEO_MAX_SIZE {
@@ -415,9 +431,9 @@ impl Host for WindowsHost {
     fn stage_geo(&self, geo_dir: &Path, _client: Client) -> Result<PathBuf> {
         let src = check_geo_dir(geo_dir, &self.sid)?;
         let dst = geo_stage_dir()?;
-        let owner = native::sid_from_string(&self.sid)?;
+        let owners = geo_owners(&self.sid)?;
         for name in GEO_FILES {
-            copy_geo_file(&src, &dst, name, &owner)?;
+            copy_geo_file(&src, &dst, name, &owners)?;
         }
         Ok(dst)
     }

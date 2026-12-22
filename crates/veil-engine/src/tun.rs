@@ -33,6 +33,8 @@ use crate::engine::Shared;
 #[cfg(target_os = "linux")]
 pub const LINUX_TUN_NAME: &str = "veil0";
 const TUN_ADDR: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+/// The broadcast address of the adapter's /15.
+const TUN_BROADCAST: Ipv4Addr = Ipv4Addr::new(198, 19, 255, 255);
 const TUN_PREFIX: u8 = 15;
 /// What the system resolver is pointed at; every UDP/53 packet is answered anyway.
 pub const DNS_ADDR: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
@@ -1029,8 +1031,21 @@ fn target(fake: &FakeIp, dst: SocketAddr) -> Option<Address> {
     }
 }
 
+/// Multicast and broadcast (mDNS, LLMNR, SSDP) are never relayed. On Windows `IP_UNICAST_IF` does not pin
+/// them, so a relayed datagram comes back through the TUN as a new flow, which is relayed again, without end.
+/// A relay would be useless anyway: the answers come from other addresses than the one it is connected to.
+fn is_group(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_multicast() || v4.is_broadcast() || v4 == TUN_BROADCAST,
+        IpAddr::V6(v6) => v6.is_multicast(),
+    }
+}
+
 async fn handle_udp(shared: &Shared, fake: &FakeIp, mut udp: IpStackUdpStream) -> io::Result<()> {
     let dst = udp.peer_addr();
+    if is_group(dst.ip()) {
+        return Ok(());
+    }
     let mut buf = vec![0u8; 64 * 1024];
     if dst.port() == 53 {
         loop {
@@ -1098,6 +1113,16 @@ async fn forward_dns(query: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_addresses_are_not_relayed() {
+        for ip in ["224.0.0.251", "224.0.0.252", "239.255.255.250", "255.255.255.255", "198.19.255.255", "ff02::fb", "ff02::1:3", "::ffff:224.0.0.251"] {
+            assert!(is_group(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["1.1.1.1", "192.168.1.10", "198.18.0.2", "2001:db8::1", "fe80::1"] {
+            assert!(!is_group(ip.parse().unwrap()), "{ip}");
+        }
+    }
 
     #[test]
     fn host_routes_follow_the_endpoint_list() {
