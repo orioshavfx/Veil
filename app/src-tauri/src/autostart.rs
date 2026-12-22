@@ -1,7 +1,8 @@
 //! Start Veil at login (Settings → Startup).
 //!
 //! macOS: a LaunchAgent in `~/Library/LaunchAgents`. Windows: a value under
-//! `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Both start the app with `--hidden`
+//! `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Linux: a desktop entry in
+//! `~/.config/autostart`. All start the app with `--hidden`
 //! (menu bar / tray only, no window). Everything is per user and needs no admin rights;
 //! turning the setting off removes the entry again.
 
@@ -124,7 +125,15 @@ mod imp {
     }
 
     pub fn render(exe: &str) -> String {
-        let escaped = exe.replace('\\', "\\\\").replace('"', "\\\"");
+        // Inside quotes an Exec line escapes these four; a percent sign starts a field code.
+        let mut escaped = String::with_capacity(exe.len());
+        for c in exe.chars() {
+            match c {
+                '\\' | '"' | '`' | '$' => escaped.extend(['\\', c]),
+                '%' => escaped.push_str("%%"),
+                c => escaped.push(c),
+            }
+        }
         format!(
             "[Desktop Entry]\nType=Application\nName=Veil\nExec=\"{escaped}\" {}\nX-GNOME-Autostart-enabled=true\n",
             crate::core::HIDDEN_ARG
@@ -141,9 +150,19 @@ mod imp {
             };
         }
         let exe = std::env::current_exe().context("cannot find the app")?;
-        let exe = exe.to_str().context("the app path is not valid UTF-8")?;
+        let env = |name: &str| std::env::var(name).ok();
+        let program = program(env("VEIL_LAUNCHER").as_deref(), env("APPIMAGE").as_deref(), &exe)?;
         fs::create_dir_all(path.parent().context("no autostart folder")?)?;
-        fs::write(&path, render(exe)).context("writing the autostart entry")
+        fs::write(&path, render(&program)).context("writing the autostart entry")
+    }
+
+    /// What to start at login. The launcher that install.sh writes comes first (it copes with systems without
+    /// FUSE), then the AppImage file: the running binary of an AppImage is inside a mount that is gone later.
+    pub fn program(launcher: Option<&str>, appimage: Option<&str>, exe: &Path) -> Result<String> {
+        match launcher.map(Path::new).filter(|l| l.is_absolute() && l.is_file()).and_then(Path::to_str) {
+            Some(l) => Ok(l.to_string()),
+            None => crate::core::linux_app_path(appimage, exe),
+        }
     }
 
     #[cfg(test)]
@@ -153,6 +172,25 @@ mod imp {
             let d = super::render("/usr/bin/veil-app");
             assert!(d.contains("Exec=\"/usr/bin/veil-app\" --hidden"));
             assert!(d.contains("X-GNOME-Autostart-enabled=true"));
+        }
+
+        #[test]
+        fn exec_line_is_escaped() {
+            let d = super::render(r#"/home/a b/$x`"\50%/Veil.AppImage"#);
+            assert!(d.contains(r#"Exec="/home/a b/\$x\`\"\\50%%/Veil.AppImage" --hidden"#), "{d}");
+        }
+
+        #[test]
+        fn an_appimage_starts_from_its_launcher_or_file_never_its_mount() {
+            use std::path::Path;
+            let mounted = Path::new("/tmp/.mount_VeilAb/usr/bin/veil-app");
+            let file = "/home/me/.local/share/veil/Veil.AppImage";
+            assert_eq!(super::program(None, Some(file), mounted).unwrap(), file);
+            // A launcher that is not there is not used.
+            assert_eq!(super::program(Some("/no/such/veil"), Some(file), mounted).unwrap(), file);
+            assert_eq!(super::program(Some("/bin/sh"), Some(file), mounted).unwrap(), "/bin/sh");
+            assert!(super::program(None, None, mounted).is_err());
+            assert_eq!(super::program(None, None, Path::new("/usr/bin/veil-app")).unwrap(), "/usr/bin/veil-app");
         }
     }
 }

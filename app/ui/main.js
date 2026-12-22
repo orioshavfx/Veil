@@ -208,8 +208,8 @@ function render() {
   $('kill-switch-row').hidden = !killShown;
   $('kill-switch-desc').hidden = !killShown;
   $('kill-switch').checked = Boolean(s.kill_switch);
-  // The kill switch options need the helper's rules (pf on macOS, nftables on Linux) and the kill switch on.
-  const optionsShown = killShown && Boolean(s.kill_switch) && (s.platform === 'macos' || s.platform === 'linux');
+  // The kill switch options belong to the kill switch: shown while it is on.
+  const optionsShown = killShown && Boolean(s.kill_switch);
   $('keep-block-row').hidden = !optionsShown;
   $('keep-block-desc').hidden = !optionsShown;
   $('keep-block-on-quit').checked = Boolean(s.keep_block_on_quit);

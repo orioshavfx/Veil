@@ -4,6 +4,8 @@ mod autostart;
 mod core;
 mod plan;
 mod popover;
+#[cfg(target_os = "linux")]
+mod single_instance;
 mod updater;
 
 use std::time::Duration;
@@ -133,7 +135,7 @@ async fn disconnect(app: AppHandle, core: CoreState<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// Kill switch (macOS TUN): "Disconnect" leaves the tunnel on standby, blocking VPN traffic.
+/// Kill switch (TUN mode): "Disconnect" leaves the tunnel on standby, blocking VPN traffic.
 #[tauri::command]
 async fn set_kill_switch(app: AppHandle, core: CoreState<'_>, enabled: bool) -> Result<(), String> {
     let r = core.lock().await.set_kill_switch(enabled).await.map_err(msg);
@@ -454,6 +456,26 @@ fn show_window(app: &AppHandle) {
     }
 }
 
+/// The end of a Linux session (or `kill`) is a signal: quit the normal way, so that the system proxy, the TUN
+/// and the kill switch are left as Quit leaves them.
+#[cfg(target_os = "linux")]
+fn quit_on_signals(app: &AppHandle) {
+    use tokio::signal::unix::{SignalKind, signal};
+    for kind in [SignalKind::terminate(), SignalKind::interrupt(), SignalKind::hangup()] {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            match signal(kind) {
+                Ok(mut s) => {
+                    s.recv().await;
+                    tracing::info!("asked to quit by a signal");
+                    app.exit(0);
+                }
+                Err(e) => tracing::warn!("cannot watch for signals: {e}"),
+            }
+        });
+    }
+}
+
 /// Where the log goes: ~/Library/Logs/Veil on macOS, ~/.local/state/veil on Linux, %LOCALAPPDATA%\Veil on Windows.
 fn log_dir() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
@@ -526,11 +548,11 @@ mod log_tests {
     }
 }
 
-/// Logoff / shutdown: restores the system proxy. Windows ends the session by terminating
-/// processes after `WM_ENDSESSION`; whether tao turns that into `RunEvent::Exit` is not
-/// something to rely on, and a leftover proxy on a dead port breaks the network until the
-/// next start. A hidden top-level window (message-only windows get no session messages)
-/// on its own thread handles the message and restores the settings synchronously.
+/// Logoff / shutdown: restores the system proxy and tells the helper what to do with the kill switch.
+/// Windows ends the session by terminating processes after `WM_ENDSESSION`; whether tao turns that
+/// into `RunEvent::Exit` is not something to rely on, and a leftover proxy on a dead port breaks the
+/// network until the next start. A hidden top-level window (message-only windows get no session
+/// messages) on its own thread handles the message and restores the settings synchronously.
 #[cfg(windows)]
 mod session_end {
     use std::path::PathBuf;
@@ -552,9 +574,14 @@ mod session_end {
             if let Some(path) = BACKUP.get() {
                 let _ = veil_sysproxy::restore(path);
             }
-            // TUN mode: the DNS (NRPT) rule would survive the reboot with nobody answering.
-            // Straight from the registry: the session is ending, there is no time for PowerShell.
-            veil_sysproxy::tun_cleanup_session_end();
+            // The kill switch: as Quit does. Windows waits a few seconds for this window; the helper
+            // finishes on its own once it has the request.
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                crate::core::tell_helper_session_ends();
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(4));
             return 0;
         }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -695,6 +722,10 @@ fn main() {
     if !single_instance::acquire(if connect_tun { Duration::from_secs(5) } else { Duration::ZERO }) {
         return;
     }
+    #[cfg(target_os = "linux")]
+    let Some(instance) = single_instance::claim(!hidden) else {
+        return;
+    };
     init_logging();
     // A panic must not leave the system pointing at a tunnel that is about to die. The hook
     // itself touches nothing (any thread, any state): it raises a flag, and the TUN reaper
@@ -750,6 +781,14 @@ fn main() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(listener) = instance.0 {
+                    let app = handle.clone();
+                    single_instance::listen(listener, move || show_window(&app));
+                }
+                quit_on_signals(&handle);
+            }
             // Applied at startup, before the tray and the window are set up (macOS).
             let hide_dock = app.state::<Mutex<Core>>().blocking_lock().hide_dock_icon();
             apply_dock_icon(&handle, hide_dock);
@@ -1011,7 +1050,7 @@ fn main() {
             // The autostart entry follows the app if it was moved; then connect / standby.
             app.state::<Mutex<Core>>().blocking_lock().refresh_autostart();
             // The helper's GitHub exception follows the setting. The helper keeps its flag across
-            // app starts, so it is sent every time, on and off (macOS; failures are logged).
+            // app starts, so it is sent every time, on and off (failures are logged).
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 handle.state::<Mutex<Core>>().lock().await.sync_github_direct().await;
@@ -1021,7 +1060,7 @@ fn main() {
                 tauri::async_runtime::spawn(startup_connect(handle));
             }
 
-            // macOS: one quiet check for a newer release (if configured and not turned off).
+            // One quiet check for a newer release (if this copy can update itself and it is not turned off).
             updater::spawn_startup_check(app.handle());
 
             // Refresh subscriptions that are due, in the background.
@@ -1064,6 +1103,9 @@ fn main() {
         RunEvent::ExitRequested { code: Some(tauri::RESTART_EXIT_CODE), .. } => {
             EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
             tracing::info!("restarting into the updated app");
+            // The new copy must find the way free.
+            #[cfg(any(windows, target_os = "linux"))]
+            single_instance::release();
         }
         RunEvent::ExitRequested { api, .. } => {
             if CLEANED_UP.load(std::sync::atomic::Ordering::SeqCst) {

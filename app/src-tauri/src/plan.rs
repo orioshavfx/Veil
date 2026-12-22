@@ -88,7 +88,6 @@ pub const AUTO_RECONNECT_BACKOFF: Duration = Duration::from_secs(60);
 
 /// Whether the helper's failed-connection count says that connections fail (not just that the
 /// VPN is silent).
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub fn connections_failing(proxy_failures: u32) -> bool {
     proxy_failures >= AUTO_RECONNECT_FAILURES
 }
@@ -98,7 +97,6 @@ pub fn connections_failing(proxy_failures: u32) -> bool {
 /// after the last automatic reconnect. `done_this_episode` is set by an automatic reconnect and
 /// cleared when the stall ends; `since_last` is the time since the last automatic reconnect of any
 /// episode (None: never).
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub fn decide_auto_reconnect(
     stalled: bool,
     failing: bool,
@@ -110,20 +108,17 @@ pub fn decide_auto_reconnect(
 
 /// The server's IP address from an endpoint as the helper reports it (`ip:port`, or
 /// `[ipv6]:port`).
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub fn endpoint_ip(endpoint: &str) -> &str {
     let host = endpoint.rsplit_once(':').map_or(endpoint, |(host, _)| host);
     host.trim_start_matches('[').trim_end_matches(']')
 }
 
 /// Whether the helper's endpoint source is not a fresh answer: the last known address is in use.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub fn endpoint_cached(source: Option<&str>) -> bool {
     matches!(source, Some("cached" | "saved"))
 }
 
 /// The note shown while the server is dialled at its last known address.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub fn cached_notice(endpoints: &[String]) -> String {
     let ip = endpoints.first().map_or("unknown address", |e| endpoint_ip(e));
     format!("Cannot resolve the server; using the last known address ({ip}).")

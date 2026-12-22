@@ -153,6 +153,8 @@ chmod 755 "$APPIMAGE_DEST"
 cat <<EOF > "$LAUNCHER"
 #!/bin/sh
 APP="$APPIMAGE_DEST"
+# "Launch Veil when I log in" starts this script, not the AppImage's temporary mount.
+export VEIL_LAUNCHER="$LAUNCHER"
 if [ ! -e /dev/fuse ] || [ ! -r /dev/fuse ]; then
     exec "\$APP" --appimage-extract-and-run "\$@"
 fi

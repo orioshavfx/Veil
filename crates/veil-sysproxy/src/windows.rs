@@ -658,8 +658,6 @@ pub fn tun_cleanup_if_orphaned() -> Option<CleanupReport> {
 
 pub fn tun_cleanup_own() {}
 
-pub fn tun_cleanup_session_end() {}
-
 pub fn tun_leftovers_suspected() -> bool {
     false
 }
