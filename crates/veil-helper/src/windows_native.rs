@@ -828,8 +828,9 @@ pub fn create_or_configure(
 }
 
 /// Restart after each failure, with the delays in `restart_ms`, also for failures that are not crashes.
+/// A restart action needs SERVICE_START on the handle too, or Windows answers "access denied".
 pub fn set_failure_actions(name: &str, reset_secs: u32, restart_ms: &[u32]) -> Result<()> {
-    let Some(h) = open_service(name, SERVICE_CHANGE_CONFIG)? else {
+    let Some(h) = open_service(name, SERVICE_CHANGE_CONFIG | SERVICE_START)? else {
         bail!("the helper service is not installed");
     };
     let mut actions: Vec<SC_ACTION> = restart_ms
