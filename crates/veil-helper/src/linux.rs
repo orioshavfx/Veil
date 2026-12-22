@@ -173,15 +173,52 @@ pub fn uninstall() -> Result<()> {
     run_as_admin(&uninstall_script())
 }
 
-fn run_as_admin(script: &str) -> Result<()> {
-    let out = if unsafe { libc::geteuid() } == 0 {
-        Command::new("/bin/sh").args(["-c", script]).output().context("cannot run /bin/sh")?
+/// Installs a .deb over the installed one, as root (one password prompt). Root works on its own copy and
+/// installs only the bytes given here, so that nothing can swap the file while the prompt is open. Dependencies
+/// are not downloaded. False when the prompt was declined.
+pub fn install_deb(package: &[u8]) -> Result<bool> {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let stage = std::env::temp_dir().join(format!("{LABEL}.update.{}.{}", std::process::id(), nanos));
+    std::fs::DirBuilder::new().mode(0o700).create(&stage).context("cannot create stage directory")?;
+    let file = stage.join("veil.deb");
+    let done = std::fs::write(&file, package)
+        .context("cannot stage the package")
+        .and_then(|()| crate::file_hash(&file))
+        .and_then(|hash| admin_output(&install_deb_script(&file.to_string_lossy(), &hash)));
+    let _ = std::fs::remove_dir_all(&stage);
+    let out = done?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    if matches!(out.status.code(), Some(126 | 127)) {
+        return Ok(false);
+    }
+    bail!("the package was not installed: {}", String::from_utf8_lossy(&out.stderr).trim())
+}
+
+fn install_deb_script(file: &str, hash: &str) -> String {
+    format!(
+        "d=$(mktemp -d /var/tmp/veil-update.XXXXXX) || exit 1; trap 'rm -rf \"$d\"' EXIT; \
+         cp -- {} \"$d/veil.deb\" || exit 1; \
+         [ \"$(sha256sum \"$d/veil.deb\" | cut -d' ' -f1)\" = {hash} ] || {{ echo 'the package changed' >&2; exit 1; }}; \
+         dpkg -i \"$d/veil.deb\" || exit 1",
+        shell_quote(file)
+    )
+}
+
+fn admin_output(script: &str) -> Result<std::process::Output> {
+    if unsafe { libc::geteuid() } == 0 {
+        Command::new("/bin/sh").args(["-c", script]).output().context("cannot run /bin/sh")
     } else {
         Command::new("pkexec")
             .args(["/bin/sh", "-c", script])
             .output()
-            .context("cannot run pkexec (install polkit, or run `sudo veil helper-install`)")?
-    };
+            .context("cannot run pkexec (install polkit, or run `sudo veil helper-install`)")
+    }
+}
+
+fn run_as_admin(script: &str) -> Result<()> {
+    let out = admin_output(script)?;
     if !out.status.success() {
         if matches!(out.status.code(), Some(126 | 127)) {
             bail!("cancelled by user");
@@ -263,6 +300,28 @@ WantedBy=sysinit.target\n";
         assert!(s.contains("'table inet veil\ndelete table inet veil\n'"));
         // Failure aborts: the steps before the removal all exit on error.
         assert!(s[..rm_units].matches("|| exit 1").count() >= 4, "{s}");
+    }
+
+    /// The script with a stand-in for dpkg: root installs exactly the bytes that were checked.
+    #[test]
+    fn a_package_is_installed_only_with_its_own_hash() {
+        let dir = std::env::temp_dir().join(format!("veil-deb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, seen) = (dir.join("it's.deb"), dir.join("seen"));
+        std::fs::write(&file, b"package").unwrap();
+        let hash = crate::file_hash(&file).unwrap();
+        let run = |hash: &str| {
+            let fake = format!("dpkg() {{ cp \"$2\" {}; }}; ", shell_quote(&seen.to_string_lossy()));
+            let script = fake + &install_deb_script(&file.to_string_lossy(), hash);
+            Command::new("/bin/sh").args(["-c", &script]).output().unwrap()
+        };
+        let out = run(&hash);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read(&seen).unwrap(), b"package");
+        std::fs::remove_file(&seen).unwrap();
+        assert!(!run(&"0".repeat(64)).status.success());
+        assert!(!seen.exists(), "a changed package never reaches dpkg");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

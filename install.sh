@@ -155,11 +155,10 @@ cat <<EOF > "$LAUNCHER"
 APP="$APPIMAGE_DEST"
 # "Launch Veil when I log in" starts this script, not the AppImage's temporary mount.
 export VEIL_LAUNCHER="$LAUNCHER"
-if [ ! -e /dev/fuse ] || [ ! -r /dev/fuse ]; then
-    exec "\$APP" --appimage-extract-and-run "\$@"
-fi
-if command -v ldconfig >/dev/null 2>&1 && ! ldconfig -p 2>/dev/null | grep -q 'libfuse\.so\.2'; then
-    exec "\$APP" --appimage-extract-and-run "\$@"
+# Without FUSE the AppImage unpacks itself. Set as a variable, so that a restart after an update does too.
+if [ ! -r /dev/fuse ] ||
+   { command -v ldconfig >/dev/null 2>&1 && ! ldconfig -p 2>/dev/null | grep -q 'libfuse\.so\.2'; }; then
+    export APPIMAGE_EXTRACT_AND_RUN=1
 fi
 exec "\$APP" "\$@"
 EOF

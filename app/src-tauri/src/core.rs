@@ -343,7 +343,6 @@ impl Core {
 
     /// Shows `msg` like a connection error (window, panel) until the next connection: an
     /// update that failed after it had turned the VPN off.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn set_error(&mut self, msg: String) {
         self.last_error = Some(msg);
     }
@@ -1057,7 +1056,6 @@ impl Core {
     /// session; the helper ends the tunnel when the process is gone and keeps the block until
     /// the new app engages it again (restart path R: a restart keeps the block). Otherwise this
     /// is `quit`. Returns true when the block was kept.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub async fn prepare_restart(&mut self) -> bool {
         if self.kill_switch_enforced() {
             tracing::info!("restarting with the kill switch on: its block stays in place");
@@ -1070,7 +1068,6 @@ impl Core {
 
     /// With the kill switch enforced, an update downloads only through a running VPN: the
     /// block refuses every other route, and there is no direct route for updates yet.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn update_waits_for_vpn(&self) -> bool {
         self.kill_switch_enforced() && !self.is_connected()
     }
@@ -1786,7 +1783,6 @@ async fn ensure_helper() -> Result<()> {
 /// itself: https, and one of the three GitHub hosts) and the bytes are read here. The GitHub
 /// exception is set first, because the download needs it. Blocking: call it off the async
 /// workers. The caller checks the update's signature.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn fetch_github(url: &str, name: &str) -> Result<Vec<u8>> {
     helper_answer(veil_helper::call(&veil_helper::Request::GithubDirect { on: true }))?;
     let req = veil_helper::Request::FetchGithub { url: url.to_string(), name: name.to_string() };

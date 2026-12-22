@@ -180,7 +180,7 @@ pub use macos::{INSTALL_PATH, PLIST_PATH, SOCKET_PATH, call, install, uninstall}
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{INSTALL_PATH, SOCKET_PATH, UNIT_PATH, call, install, uninstall};
+pub use linux::{INSTALL_PATH, SOCKET_PATH, UNIT_PATH, call, install, install_deb, uninstall};
 
 /// Plans for the Windows helper that need no Windows API (names, SDDL, binPath, step order). Compiled
 /// on Windows and in tests, so the plans are checked on every platform.
