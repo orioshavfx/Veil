@@ -46,10 +46,23 @@ own servers (share links or subscription URLs) and set up routing rules yourself
 - Menu bar panel: connect/disconnect, current server and its ping, pinned servers.
 - Optional kill switch for rules (TUN mode, macOS; off by default, Settings → "Block sites that
   use VPN while it is off"): while Veil is open and disconnected, connections that the rules send
-  through the VPN are blocked instead of going out directly; direct ones keep working. Quit Veil
-  to restore normal internet. Limits: TUN mode only; a connection to a bare IP address (no domain
-  name, e.g. hard-coded in an app) is not matched against domain rules, only against IP rules
-  and the routing mode.
+  through the VPN are blocked instead of going out directly. The block has three states: session
+  (tunnel running), held (after Quit or tunnel loss, no tunnel; hostnames still resolve through the
+  helper's own DNS) and boot (below). While the tunnel runs, only the helper's own traffic goes
+  direct; other traffic uses the tunnel. Local network (10/8, 172.16/12, 192.168/16, 169.254/16,
+  link-local and multicast, and AirDrop via `awdl0`) works in every state. Limits: TUN mode only; a
+  connection to a bare IP address (no domain name, e.g. hard-coded in an app) is not matched
+  against domain rules, only against IP rules and the routing mode.
+- Settings for the kill switch and updates (all off by default):
+  - **Keep block on quit:** Quit keeps the block (held state). Without it, Quit lifts the block.
+  - **Block after reboot:** blocks the internet from boot until Veil starts, using a cache of
+    server IPs. It forces **Launch Veil when I log in** on, and that cannot be turned off while
+    this is on. If Veil is not installed or the app was removed, the block is cancelled. If the
+    cache is missing or unreadable, the whole network (except local network and DHCP) is blocked
+    until Veil starts, and Veil itself is blocked too. Rescue: `sudo pfctl -a dev.veil -F all`.
+  - **Direct updates:** app updates are downloaded by the TUN helper, as root, directly from
+    github.com, release-assets.githubusercontent.com and objects.githubusercontent.com only. The
+    app still checks the signature.
 
 The interface is English only.
 
@@ -99,6 +112,9 @@ proxy set, since the updater uses the macOS system proxy), the User-Agent
 fixed URL: your Veil version, servers, settings or any identifier are not sent, and there is no
 telemetry. Turn the startup check off in Settings → Updates → "Check for updates at startup";
 then Veil asks GitHub only when you click **Check for updates**.
+
+With **Direct updates** on (see above), the download bypasses the VPN and goes straight from GitHub
+to the TUN helper. The update check still goes through the VPN in this version.
 
 ## Build from source
 

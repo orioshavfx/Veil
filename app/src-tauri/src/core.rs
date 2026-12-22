@@ -1,7 +1,7 @@
 //! Application state behind the UI: profiles, settings and the live connection.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +13,10 @@ use veil_config::{PRESETS, RoutingRule, Subscription, SubscriptionUsage, geodata
 use veil_engine::rules::Rules;
 use veil_engine::{Engine, EngineConfig};
 
-/// `Tun` (through the privileged helper) exists on macOS only; Windows runs TUN inside the app.
+use crate::plan::{Session, Step, UserEvent, cached_notice, decide_auto_reconnect, plan, session_of};
+
+/// `Tun` is the TUN session in the privileged helper (macOS, Linux and Windows); `Proxy` is the
+/// in-app engine (Proxy mode).
 #[cfg_attr(windows, allow(dead_code))]
 enum Conn {
     Proxy { engine: Box<Engine>, sysproxy: bool },
@@ -37,14 +40,17 @@ pub struct Core {
     tun_epoch: u64,
     connected_at: Option<Instant>,
     last_error: Option<String>,
+    /// The TUN session is up but the helper reports that the server does not answer (see
+    /// `note_health`). Only ever set for an active TUN session, never on standby.
+    stalled: bool,
+    /// A note that is not an error: the server is dialled at its last known address.
+    notice: Option<String>,
+    /// An automatic reconnect was made in the current stall episode (see `auto_reconnect`).
+    auto_reconnect_done: bool,
+    /// When the last automatic reconnect was made, of any episode (the backoff).
+    last_auto_reconnect: Option<Instant>,
     /// Set after the app started an elevated copy of itself and should now quit.
     relaunch: bool,
-    /// Started by `--connect-tun`: never ask for elevation again (no UAC loops).
-    no_relaunch: bool,
-    /// An elevated copy has been started and this one is on its way out: a second
-    /// `connect` (double click, tray menu) must not show another UAC prompt.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    elevated_started: bool,
 }
 
 #[derive(Serialize)]
@@ -80,7 +86,7 @@ pub struct UiState {
     connected: bool,
     /// Disconnected, but the TUN stays on standby and blocks VPN traffic (kill switch).
     standby: bool,
-    /// The kill switch setting, and whether this platform offers it (macOS TUN).
+    /// The kill switch setting, and whether this platform offers it (macOS and Linux TUN).
     kill_switch: bool,
     standby_available: bool,
     /// Settings → Updates: check GitHub for a new version at startup (macOS).
@@ -88,11 +94,27 @@ pub struct UiState {
     auto_connect: bool,
     launch_at_login: bool,
     autostart_available: bool,
+    /// Kill switch (macOS and Linux): keep the block when quitting.
+    keep_block_on_quit: bool,
+    /// Kill switch (macOS and Linux): the boot block is armed. It forces `launch_at_login` on.
+    block_after_reboot: bool,
+    /// macOS: updates download through the helper from GitHub, not through the VPN.
+    updates_direct: bool,
+    /// macOS: the Dock icon is hidden (Veil lives in the menu bar).
+    hide_dock_icon: bool,
+    /// Kill switch (macOS): Tailscale's addresses are let through.
+    allow_tailscale: bool,
+    /// Whether the Dock icon option exists on this platform (macOS only).
+    dock_icon_available: bool,
+    /// Connected, but the server does not answer: the tunnel is stalled (TUN only).
+    stalled: bool,
+    /// A note that is not an error, e.g. the server is reached at its last known address.
+    notice: Option<String>,
     error: Option<String>,
     port: u16,
     /// `macos` or `windows`, for platform-specific texts in the UI.
     platform: &'static str,
-    /// TUN mode: macOS (privileged helper) and Windows (elevated app + wintun.dll).
+    /// TUN mode: macOS and Linux (privileged helper) and Windows (helper service + wintun.dll).
     tun_available: bool,
 }
 
@@ -100,6 +122,7 @@ pub struct UiState {
 pub struct TrayInfo {
     pub connected: bool,
     pub standby: bool,
+    pub stalled: bool,
     pub selected: Option<Uuid>,
     pub server_name: String,
     pub protocol: Option<&'static str>,
@@ -191,9 +214,11 @@ impl Core {
             tun_epoch: 0,
             connected_at: None,
             last_error,
+            stalled: false,
+            notice: None,
+            auto_reconnect_done: false,
+            last_auto_reconnect: None,
             relaunch: false,
-            no_relaunch: false,
-            elevated_started: false,
         })
     }
 
@@ -246,12 +271,20 @@ impl Core {
             presets: PRESETS.to_vec(),
             connected: self.is_connected(),
             standby: self.standby,
+            stalled: self.stalled,
+            notice: self.notice.clone(),
             kill_switch: self.state.settings.kill_switch,
             standby_available: STANDBY_AVAILABLE,
             check_updates: self.state.settings.check_updates,
             auto_connect: self.state.settings.auto_connect,
-            launch_at_login: self.state.settings.launch_at_login,
+            launch_at_login: self.launch_at_login(),
             autostart_available: crate::autostart::AVAILABLE,
+            keep_block_on_quit: self.state.settings.keep_block_on_quit,
+            block_after_reboot: self.state.settings.block_after_reboot,
+            updates_direct: self.state.settings.updates_direct,
+            hide_dock_icon: self.state.settings.hide_dock_icon,
+            allow_tailscale: self.state.settings.allow_tailscale,
+            dock_icon_available: DOCK_ICON_AVAILABLE,
             error: self.last_error.clone(),
             port: self.state.settings.mixed_port,
             platform: std::env::consts::OS,
@@ -265,10 +298,8 @@ impl Core {
         std::mem::take(&mut self.relaunch)
     }
 
-    /// Connect right after an elevated start (`--connect-tun`): TUN only if the saved
-    /// mode is TUN, and never asks for elevation again.
+    /// Connect right after a start with `--connect-tun`: TUN only if the saved mode is TUN.
     pub async fn connect_after_elevation(&mut self) -> Result<()> {
-        self.no_relaunch = true;
         if self.state.settings.mode != ConnectionMode::Tun || self.conn.is_some() {
             return Ok(());
         }
@@ -285,11 +316,20 @@ impl Core {
         self.standby
     }
 
+    /// Connected through TUN, but the server does not answer (see `note_health`).
+    pub fn is_stalled(&self) -> bool {
+        self.session() == Session::Stalled
+    }
+
+    /// The note that is not an error: the server is dialled at its last known address.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
     fn session(&self) -> Session {
-        match (&self.conn, self.standby) {
-            (None, _) => Session::Off,
-            (Some(_), false) => Session::Running,
-            (Some(_), true) => Session::Standby,
+        match &self.conn {
+            None => Session::Off,
+            Some(conn) => session_of(matches!(conn, Conn::Tun), self.standby, self.stalled),
         }
     }
 
@@ -328,6 +368,7 @@ impl Core {
         TrayInfo {
             connected: self.is_connected(),
             standby: self.standby,
+            stalled: self.stalled,
             selected: selected.map(|p| p.id),
             server_name: selected.map(|p| p.name.clone()).unwrap_or_default(),
             protocol: selected.map(|p| p.server.protocol.name()),
@@ -482,6 +523,7 @@ impl Core {
         self.state.selected = Some(id);
         self.save()?;
         tracing::info!("switching to {}", profile.name);
+        let boot_server = profile.server.clone();
         // Swap the server inside the running session; no reconnect.
         match &self.conn {
             Some(Conn::Proxy { engine, .. }) => engine.set_server(profile.server).await?,
@@ -495,11 +537,29 @@ impl Core {
             }
             None => {}
         }
+        // The boot block caches the server's addresses, so it follows the selection.
+        if self.state.settings.block_after_reboot {
+            self.refresh_boot_block(boot_server).await;
+        }
         Ok(())
+    }
+
+    /// Re-arms the boot block for `server` (the helper keeps the old cache when it cannot resolve
+    /// the new one, and says so). A failure is shown; nothing is lifted here.
+    async fn refresh_boot_block(&mut self, server: veil_config::ServerConfig) {
+        if let Err(e) = persist_boot_block(true, Some(server)).await {
+            tracing::warn!("block after reboot: {e:#}");
+            self.last_error = Some(format!("The block after reboot does not use the selected server yet: {e:#}"));
+        }
     }
 
     pub async fn set_mode(&mut self, mode: ConnectionMode) -> Result<()> {
         let previous = self.state.settings.mode;
+        // The kill switch blocks everything outside the tunnel, which the Proxy mode does not
+        // use. Leaving TUN would lift it, so the switch is refused until the kill switch is off.
+        if self.state.settings.kill_switch && previous == ConnectionMode::Tun && !matches!(mode, ConnectionMode::Tun) {
+            bail!("Turn the kill switch off before switching to Proxy mode: it blocks traffic outside the tunnel.");
+        }
         let was_connected = self.is_connected();
         self.state.settings.mode = mode;
         self.save()?;
@@ -571,6 +631,12 @@ impl Core {
     /// Turns the kill switch on or off. Off while on standby: the tunnel is removed and the
     /// system is back to normal at once.
     pub async fn set_kill_switch(&mut self, on: bool) -> Result<()> {
+        let was_on = self.state.settings.kill_switch;
+        // The boot block belongs to the kill switch: it is disarmed with it (no rule is lifted
+        // here; a failure keeps the kill switch on and says why).
+        if !on && self.state.settings.block_after_reboot {
+            self.set_block_after_reboot(false).await?;
+        }
         self.state.settings.kill_switch = on;
         self.save()?;
         self.settings_changed().await;
@@ -578,6 +644,45 @@ impl Core {
         if on && self.conn.is_none() {
             self.start_in_standby().await;
         }
+        // Off with nothing connected: lift rules that a session which died may have left behind.
+        if !on && self.conn.is_none() {
+            lift_kill_switch().await;
+        }
+        // Changed while a TUN tunnel runs: its pf rules were set (or not) at its start, so it
+        // has to start again. The new Start sets or clears the rules.
+        if was_on != on
+            && matches!(self.conn, Some(Conn::Tun))
+            && !self.standby
+            && cfg!(any(target_os = "macos", target_os = "linux"))
+        {
+            if on {
+                // Enabling: the new Start sets the rules in place of the running tunnel's, with no gap.
+                return self.replace_tun_session().await;
+            }
+            // Disabling (lift path L1: the user turns the kill switch off): the rules must go, and
+            // only a Stop removes them, so the tunnel restarts.
+            self.disconnect().await;
+            self.connect().await?;
+        }
+        Ok(())
+    }
+
+    /// Settings → Kill switch: "Allow Tailscale". The rules are set at the start of a tunnel, so a
+    /// running one (connected or on standby) is replaced, with no gap in the block.
+    pub async fn set_allow_tailscale(&mut self, on: bool) -> Result<()> {
+        if self.state.settings.allow_tailscale == on {
+            return Ok(());
+        }
+        self.state.settings.allow_tailscale = on;
+        self.save()?;
+        if !matches!(self.conn, Some(Conn::Tun)) || !self.kill_switch_enforced() {
+            return Ok(());
+        }
+        if !self.standby {
+            return self.replace_tun_session().await;
+        }
+        self.drop_tun_locally();
+        self.start_in_standby().await;
         Ok(())
     }
 
@@ -590,17 +695,111 @@ impl Core {
     /// Settings → Startup: start the app at login. The system entry is changed first and the
     /// setting follows only when that worked, so the switch never shows a state that is not real.
     pub fn set_launch_at_login(&mut self, on: bool) -> Result<()> {
+        // The boot block needs Veil to start at login: it stays on while the block is armed.
+        if !on && self.state.settings.block_after_reboot {
+            bail!("Turn off “Block after reboot” first: it needs Veil to start at login.");
+        }
         crate::autostart::set(on)?;
         self.state.settings.launch_at_login = on;
         self.save()
     }
 
+    /// Whether Veil starts at login: the setting, or forced on by the armed boot block.
+    fn launch_at_login(&self) -> bool {
+        self.state.settings.launch_at_login || self.state.settings.block_after_reboot
+    }
+
     /// Start of the app: the autostart entry points at the app as it is now (it may have moved).
     pub fn refresh_autostart(&self) {
-        if self.state.settings.launch_at_login
+        if self.launch_at_login()
             && let Err(e) = crate::autostart::set(true)
         {
             tracing::warn!("autostart entry: {e:#}");
+        }
+    }
+
+    /// Settings → Kill switch: keep the block when Veil quits (see `quit`).
+    pub fn set_keep_block_on_quit(&mut self, on: bool) -> Result<()> {
+        self.state.settings.keep_block_on_quit = on;
+        self.save()
+    }
+
+    /// Whether the Dock icon is hidden. Read at startup and by the settings screen.
+    pub fn hide_dock_icon(&self) -> bool {
+        self.state.settings.hide_dock_icon
+    }
+
+    /// Settings → General: hide the Dock icon (macOS). The caller applies the change to the app
+    /// (`main.rs` `apply_dock_icon`); this only stores it.
+    pub fn set_hide_dock_icon(&mut self, on: bool) -> Result<()> {
+        if !DOCK_ICON_AVAILABLE {
+            bail!("Hiding the Dock icon is available on macOS only.");
+        }
+        self.state.settings.hide_dock_icon = on;
+        self.save()
+    }
+
+    /// Settings → Kill switch: "Block after reboot". On: the helper caches the server's addresses
+    /// and restores a server-only block at boot until Veil starts; Veil then starts at login.
+    /// Off: the cache is deleted. Nothing is saved, and no login item changed, unless the helper
+    /// has answered; a failed "off" keeps the setting on, because the boot block would stay.
+    pub async fn set_block_after_reboot(&mut self, on: bool) -> Result<()> {
+        if !BOOT_BLOCK_AVAILABLE {
+            bail!("Block after reboot is available on macOS and Linux only.");
+        }
+        if !on {
+            persist_boot_block(false, None)
+                .await
+                .context("the block after reboot stays on: the TUN helper did not turn it off")?;
+            self.state.settings.block_after_reboot = false;
+            return self.save();
+        }
+        if !self.state.settings.kill_switch {
+            bail!("Turn on the kill switch first: the block after reboot is the kill switch's block.");
+        }
+        let server = self.state.selected_profile().context("add a server first")?.server.clone();
+        ensure_helper().await?;
+        persist_boot_block(true, Some(server)).await?;
+        // Login start first: the boot block without it would never be lifted by starting Veil.
+        if let Err(e) = crate::autostart::set(true) {
+            let _ = persist_boot_block(false, None).await;
+            return Err(e.context("Block after reboot needs Veil to start at login, and that could not be set"));
+        }
+        self.state.settings.block_after_reboot = true;
+        self.state.settings.launch_at_login = true;
+        if let Err(e) = self.save() {
+            let _ = persist_boot_block(false, None).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Settings → Updates: download updates through the helper from GitHub (see `updater`). The
+    /// helper must accept the change first; "off" is sent too, but a helper that cannot be
+    /// reached does not keep the setting on.
+    pub async fn set_updates_direct(&mut self, on: bool) -> Result<()> {
+        if on {
+            if !BOOT_BLOCK_AVAILABLE {
+                bail!("Direct updates are available on macOS and Linux only.");
+            }
+            send_github_direct(true)
+                .await
+                .context("the TUN helper did not accept the change: connect once in TUN mode so it is installed, then try again")?;
+        } else if let Err(e) = send_github_direct(false).await {
+            tracing::warn!("GitHub updates direct off: {e:#}");
+        }
+        self.state.settings.updates_direct = on;
+        self.save()
+    }
+
+    /// Start of the app: the helper's GitHub exception follows the setting. The helper keeps its
+    /// flag when the app quits, so this is sent in both directions. Failures are logged only.
+    pub async fn sync_github_direct(&self) {
+        if !BOOT_BLOCK_AVAILABLE {
+            return;
+        }
+        if let Err(e) = send_github_direct(self.state.settings.updates_direct).await {
+            tracing::warn!("GitHub updates direct: {e:#}");
         }
     }
 
@@ -611,6 +810,7 @@ impl Core {
     }
 
     /// After a change of mode or kill switch: a standby that is no longer allowed ends.
+    /// Lift path L3: only reached with the kill switch off (leaving TUN is refused while it is on).
     async fn settings_changed(&mut self) {
         if plan(self.session(), UserEvent::SettingsChanged, self.standby_allowed()) == Step::Stop {
             tracing::info!("standby no longer allowed by the settings: stopping TUN");
@@ -618,12 +818,44 @@ impl Core {
         }
     }
 
+    /// The mode changed while connected: the session is started again with the new mode.
     async fn reconnect_if_connected(&mut self) -> Result<()> {
-        if self.is_connected() {
-            self.disconnect().await;
-            self.connect().await?;
+        if !self.is_connected() {
+            return Ok(());
         }
-        Ok(())
+        if matches!(self.conn, Some(Conn::Tun)) && self.kill_switch_enforced() {
+            return self.replace_tun_session().await;
+        }
+        // Not enforced (kill switch off, or a Proxy session): the normal restart. A Stop lifts
+        // the rules only where the kill switch is off (lift path L1).
+        self.disconnect().await;
+        self.connect().await
+    }
+
+    /// Starts the TUN session again in place of the running one, for a change that needs new
+    /// rules: the kill switch turned on, or the mode changed (F5). No Stop comes first: Start
+    /// replaces the helper's rules in one step, so nothing is open in between. If the new Start
+    /// fails, the old session may still run in the helper, so it is tracked again rather than
+    /// forgotten, and the message says what is known.
+    async fn replace_tun_session(&mut self) -> Result<()> {
+        self.drop_tun_locally();
+        let Err(e) = self.connect().await else { return Ok(()) };
+        let helper = tokio::task::spawn_blocking(veil_helper::status).await.ok().and_then(Result::ok);
+        match helper {
+            Some(s) if s.running => {
+                self.conn = Some(Conn::Tun);
+                self.standby = s.standby;
+                self.tun_epoch += 1;
+                self.last_error = Some(format!(
+                    "Restarting the VPN failed ({e:#}). The VPN session that was running is still on, and is shown that way."
+                ));
+            }
+            _ => {
+                let maybe_blocked = if self.state.settings.kill_switch { " Traffic may still be blocked by the kill switch." } else { "" };
+                self.last_error = Some(format!("Restarting the VPN failed ({e:#}). The helper no longer runs a VPN session.{maybe_blocked}"));
+            }
+        }
+        Err(e)
     }
 
     pub async fn connect(&mut self) -> Result<()> {
@@ -647,20 +879,20 @@ impl Core {
     }
 
     async fn connect_inner(&mut self) -> Result<()> {
-        if self.elevated_started {
-            return Ok(());
-        }
         let profile = self.state.selected_profile().context("add a server first")?.clone();
         let routing = self.state.settings.routing();
         geodata::ensure_available(&routing, self.store.dir())?;
         match plan(self.session(), UserEvent::Connect, self.standby_allowed()) {
             Step::Nothing => return Ok(()),
+            // A stalled tunnel: the helper dials the server again, TUN and kill switch stay.
+            Step::Reconnect => return self.reconnect_tun(&profile.server).await,
             Step::Resume => match self.resume(&profile.server, &routing).await {
                 Ok(()) => {
                     // The helper let VPN traffic through again: the app must not go on
                     // treating the session as standby (the standby watch would then call the
                     // helper's "no standby" a lost one and stop the TUN a second later).
                     self.standby = false;
+                    self.clear_stall();
                     self.tun_epoch += 1;
                     self.connected_at = Some(Instant::now());
                     return Ok(());
@@ -668,9 +900,12 @@ impl Core {
                 // The helper lost the session (restarted, say): start from scratch.
                 Err(e) => {
                     tracing::warn!("cannot leave standby ({e:#}): starting the tunnel again");
-                    self.disconnect().await;
+                    // Not disconnect(): its Stop would lift the kill switch rules before the new
+                    // Start has put its own in place. Start replaces the rules in one step.
+                    self.drop_tun_locally();
                 }
             },
+            // Lift path L5: only when standby is not allowed, i.e. the kill switch is off.
             Step::Restart => self.disconnect().await,
             Step::Start | Step::EnterStandby | Step::Stop => {}
         }
@@ -683,6 +918,7 @@ impl Core {
                     routing,
                     geo_dir: self.store.dir().to_path_buf(),
                     tun: None,
+                    endpoints: None,
                 })
                 .await?;
                 let sysproxy = self.state.settings.set_system_proxy;
@@ -701,36 +937,30 @@ impl Core {
                 if !TUN_AVAILABLE {
                     bail!("TUN mode is not available on this system yet; switch to Proxy mode");
                 }
-                // Windows: the engine runs inside this (elevated) process. The system proxy
-                // stays off in TUN mode, as on macOS.
+                // Windows: the TUN runs in the helper service, as on the other systems; this
+                // process never starts a TUN engine. The system proxy stays off in TUN mode.
                 #[cfg(windows)]
                 {
-                    use veil_engine::tun::{TunOptions, TunRoutes};
-                    // Check first, so nobody sees a UAC prompt for a setup that cannot work.
+                    // Before any prompt: a setup that cannot work must not ask for administrator rights.
                     win::check_wintun()?;
-                    if !win::is_elevated() {
-                        if self.no_relaunch {
-                            bail!("TUN mode needs administrator rights; start Veil as administrator");
-                        }
-                        // The UAC prompt blocks until answered: keep it off the async workers.
-                        tokio::task::spawn_blocking(win::relaunch_elevated).await??;
-                        self.relaunch = true;
-                        self.elevated_started = true;
-                        return Ok(());
-                    }
-                    let engine = Engine::start(EngineConfig {
-                        listen: SocketAddr::from(([127, 0, 0, 1], port)),
-                        server: profile.server,
+                    let helper = helper_binary()?;
+                    // One administrator prompt when the helper is missing or is not the one this
+                    // app ships. A declined prompt ends the connect here, before anything starts.
+                    tokio::task::spawn_blocking(move || win::ensure_helper(&helper)).await??;
+                    let req = veil_helper::Request::Start {
+                        server: Box::new(profile.server),
                         routing,
                         geo_dir: self.store.dir().to_path_buf(),
-                        tun: Some(TunOptions {
-                            mtu: 1500,
-                            dns_backup: self.store.dir().join("dns-backup.json"),
-                            routes: TunRoutes::All,
-                        }),
-                    })
-                    .await?;
-                    self.conn = Some(Conn::Proxy { engine: Box::new(engine), sysproxy: false });
+                        mixed_port: port,
+                        routes: veil_helper::TunRoutes::All,
+                        standby: false,
+                        killswitch: self.standby_allowed(),
+                        tailscale: self.state.settings.allow_tailscale,
+                    };
+                    tokio::task::spawn_blocking(move || veil_helper::call(&req)).await??;
+                    self.conn = Some(Conn::Tun);
+                    self.clear_stall();
+                    self.tun_epoch += 1;
                 }
                 #[cfg(not(windows))]
                 {
@@ -749,9 +979,12 @@ impl Core {
                         mixed_port: port,
                         routes: veil_helper::TunRoutes::All,
                         standby: false,
+                        killswitch: self.standby_allowed(),
+                        tailscale: self.state.settings.allow_tailscale,
                     };
                     tokio::task::spawn_blocking(move || veil_helper::call(&req)).await??;
                     self.conn = Some(Conn::Tun);
+                    self.clear_stall();
                     self.tun_epoch += 1;
                 }
             }
@@ -769,21 +1002,24 @@ impl Core {
         if !self.standby_allowed() || self.conn.is_some() {
             return;
         }
-        let Some(profile) = self.state.selected_profile().cloned() else { return };
+        let Some(profile) = self.state.selected_profile().cloned() else {
+            self.kill_switch_unavailable("no server is selected");
+            return;
+        };
         let routing = self.state.settings.routing();
         if let Err(e) = geodata::ensure_available(&routing, self.store.dir()) {
-            tracing::info!("no standby before the first connection: {e:#}");
+            self.kill_switch_unavailable(&format!("{e:#}"));
             return;
         }
         let helper = match helper_binary() {
             Ok(h) => h,
             Err(e) => {
-                tracing::warn!("no standby before the first connection: {e:#}");
+                self.kill_switch_unavailable(&format!("{e:#}"));
                 return;
             }
         };
         if !tokio::task::spawn_blocking(move || veil_helper::is_current(&helper)).await.unwrap_or(false) {
-            tracing::info!("no standby before the first connection: the helper is not installed yet");
+            self.kill_switch_unavailable("the helper is not installed or is out of date");
             return;
         }
         let req = veil_helper::Request::Start {
@@ -793,6 +1029,8 @@ impl Core {
             mixed_port: self.state.settings.mixed_port,
             routes: veil_helper::TunRoutes::All,
             standby: true,
+            killswitch: true,
+            tailscale: self.state.settings.allow_tailscale,
         };
         let r = tokio::task::spawn_blocking(move || helper_ok(veil_helper::call(&req)?))
             .await
@@ -802,15 +1040,37 @@ impl Core {
             Ok(()) => {
                 self.conn = Some(Conn::Tun);
                 self.standby = true;
+                self.clear_stall();
                 self.standby_epoch += 1;
                 self.connected_at = None;
+                // The helper accepted Start, which engages the block: the "not confirmed" note is over.
+                if self.last_error.as_deref().is_some_and(|e| e.starts_with(BLOCK_UNCONFIRMED)) {
+                    self.last_error = None;
+                }
                 tracing::info!("standby before the first connection: VPN traffic blocked");
             }
-            Err(e) => tracing::warn!("no standby before the first connection: {e:#}"),
+            Err(e) => self.kill_switch_unavailable(&format!("{e:#}")),
         }
     }
 
-    /// Windows has no standby (the TUN runs inside the app).
+    /// The block could not be confirmed: the kill switch is on but the helper did not engage it.
+    /// Rules from an earlier session may still block, and nothing here checks pf, so the message
+    /// claims neither that traffic is blocked nor that it is not. The background retry (see the
+    /// helper watch in `main`) tries again.
+    #[cfg(not(windows))]
+    fn kill_switch_unavailable(&mut self, reason: &str) {
+        tracing::warn!("kill switch block not confirmed: {reason}");
+        self.last_error = Some(format!("{BLOCK_UNCONFIRMED} ({reason}). Veil keeps trying in the background."));
+    }
+
+    /// The kill switch is on and no session holds the block (nothing connected, not on standby).
+    /// The helper watch in `main` calls `start_in_standby` again while this holds.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn block_missing(&self) -> bool {
+        self.standby_allowed() && self.conn.is_none()
+    }
+
+    /// Windows has no standby yet (the kill switch is unavailable there in this stage).
     #[cfg(windows)]
     pub async fn start_in_standby(&mut self) {}
 
@@ -831,12 +1091,59 @@ impl Core {
         Ok(())
     }
 
-    /// The app is quitting: everything stops, a session on standby included, and the
-    /// system gets its normal network back.
+    /// The app is quitting. With the kill switch enforced and "keep block on quit" on, the tunnel
+    /// stops and the helper keeps the block as held (`Release`, which never flushes): nothing is
+    /// lifted. Otherwise everything stops, a session on standby included, and the system gets its
+    /// normal network back.
+    ///
+    /// Lift path Q: an explicit quit with "keep block on quit" off lifts the kill switch rules
+    /// (`Stop`, through `lift_kill_switch` or `disconnect`).
     pub async fn quit(&mut self) {
+        if self.kill_switch_enforced() && self.state.settings.keep_block_on_quit {
+            tracing::info!("quitting with the kill switch on: its block stays in place");
+            if let Err(e) = release_kill_switch().await {
+                // Never Stop instead: the rules stay as they are, and the helper ends the tunnel itself.
+                tracing::warn!("keeping the block on quit: {e:#}");
+            }
+            self.drop_tun_locally();
+            return;
+        }
         if plan(self.session(), UserEvent::Quit, self.standby_allowed()) == Step::Stop {
             self.disconnect().await;
+        } else if self.kill_switch_enforced() {
+            // Nothing connected, but rules left by an earlier session may still block.
+            lift_kill_switch().await;
         }
+    }
+
+    /// Quit for an update restart: the app is replaced and started again.
+    ///
+    /// With the kill switch enforced nothing is stopped here. This process only forgets its
+    /// session; the helper ends the tunnel when the process is gone and keeps the block until
+    /// the new app engages it again (restart path R: a restart keeps the block). Otherwise this
+    /// is `quit`. Returns true when the block was kept.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub async fn prepare_restart(&mut self) -> bool {
+        if self.kill_switch_enforced() {
+            tracing::info!("restarting with the kill switch on: its block stays in place");
+            self.drop_tun_locally();
+            return true;
+        }
+        self.quit().await;
+        false
+    }
+
+    /// With the kill switch enforced, an update downloads only through a running VPN: the
+    /// block refuses every other route, and there is no direct route for updates yet.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn update_waits_for_vpn(&self) -> bool {
+        self.kill_switch_enforced() && !self.is_connected()
+    }
+
+    /// The kill switch is enforced by packet filter rules (pf on macOS, nftables on Linux) that
+    /// survive the app and helper dying. Only in TUN mode with the setting on.
+    fn kill_switch_enforced(&self) -> bool {
+        cfg!(any(target_os = "macos", target_os = "linux")) && self.standby_allowed()
     }
 
     /// The user's "Disconnect" (button, tray, panel). With the kill switch on in TUN mode the
@@ -855,28 +1162,45 @@ impl Core {
                 match r {
                     Ok(()) => {
                         self.standby = true;
+                        self.clear_stall();
                         self.standby_epoch += 1;
                         self.connected_at = None;
                         tracing::info!("standby: VPN traffic blocked");
                     }
                     Err(e) => {
-                        tracing::error!("standby failed ({e:#}): stopping TUN instead");
-                        self.disconnect().await;
+                        // Never lift the kill switch on a failed disconnect: the tunnel stays up
+                        // and the user is told why. Disconnect can be tried again.
+                        tracing::error!("standby failed ({e:#}): the tunnel stays up");
+                        self.last_error = Some(format!(
+                            "Could not switch to the kill switch standby ({e:#}). The VPN is still on."
+                        ));
                     }
                 }
             }
+            // Lift path L5: plan gives Stop here only without standby, i.e. the kill switch is off.
             Step::Stop => self.disconnect().await,
+            // Nothing is connected, but the kill switch is on: block again, not leave the system open.
+            Step::Nothing if self.conn.is_none() && self.standby_allowed() => self.start_in_standby().await,
             _ => {}
         }
     }
 
     /// Stops everything (also a session on standby) and restores the system: quitting,
     /// switching modes, or turning the kill switch off.
+    ///
+    /// A TUN session sends `Stop`, which lifts the kill switch rules. With the kill switch on,
+    /// these are the only callers that may reach it (every lift path, see also `lift_kill_switch`):
+    /// - `quit` (path Q, an explicit quit with "keep block on quit" off);
+    /// - `set_kill_switch(false)` (L1), `settings_changed` (L3), `connect_inner` restart and
+    ///   `turn_off` stop (L5): all three only when standby is not allowed, i.e. the kill switch is off;
+    /// - `reconnect_if_connected`, `standby_lost`: only where the kill switch is not enforced
+    ///   (macOS and Linux alike); with it on, `replace_tun_session` and `start_in_standby` are used.
     pub async fn disconnect(&mut self) {
         if self.conn.is_some() {
             tracing::info!("disconnecting");
         }
         self.standby = false;
+        self.clear_stall();
         match self.conn.take() {
             Some(Conn::Proxy { engine, sysproxy }) => {
                 if sysproxy && let Err(e) = veil_sysproxy::restore(&self.proxy_backup()) {
@@ -937,10 +1261,126 @@ impl Core {
         if self.standby_token() != Some(token) {
             return false;
         }
-        tracing::error!("the helper no longer holds the standby: stopping TUN");
-        self.disconnect().await;
-        self.last_error = Some(STANDBY_LOST_MSG.into());
+        // The kill switch is kernel rules (pf on macOS, nftables on Linux), and they outlive the
+        // helper's standby. Nothing is lifted here: a new standby (Start) replaces the rules in one
+        // step. The block is reported as held only once that Start has succeeded. Linux takes this
+        // path too.
+        if self.kill_switch_enforced() {
+            tracing::error!("the helper no longer holds the standby: blocking again");
+            self.drop_tun_locally();
+            self.start_in_standby().await;
+            if self.standby {
+                self.last_error = Some(KILL_SWITCH_HOLDS_MSG.into());
+            } else {
+                self.prefix_last_error("The VPN connection stopped.");
+            }
+        } else {
+            // Kill switch off: the standby is not a block, so Stop ends it (lift path L3; with the
+            // kill switch off, L1).
+            tracing::error!("the helper no longer holds the standby: stopping TUN");
+            self.disconnect().await;
+            self.last_error = Some(STANDBY_LOST_MSG.into());
+        }
         true
+    }
+
+    /// Puts `prefix` in front of the message shown now.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    fn prefix_last_error(&mut self, prefix: &str) {
+        let rest = self.last_error.take().unwrap_or_default();
+        self.last_error = Some(format!("{prefix} {rest}").trim_end().to_string());
+    }
+
+    /// Forgets the TUN connection without telling the helper. Used where the helper already
+    /// dropped its tunnel and the kill switch rules must stay: a helper Stop would lift them.
+    fn drop_tun_locally(&mut self) {
+        self.standby = false;
+        self.clear_stall();
+        self.conn = None;
+        self.connected_at = None;
+    }
+
+    /// Forgets the stall state: the session it belonged to is gone, on standby, or replaced.
+    fn clear_stall(&mut self) {
+        self.stalled = false;
+        self.notice = None;
+        self.auto_reconnect_done = false;
+    }
+
+    /// The helper watch reports the health of the active TUN session that `token` names: stalled
+    /// (the UI then says the server does not answer) or not, and the note about the address in
+    /// use. True when what is shown changed.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    pub fn note_health(&mut self, token: u64, stalled: bool, notice: Option<String>) -> bool {
+        if self.tun_token() != Some(token) {
+            return false;
+        }
+        let changed = self.stalled != stalled || self.notice != notice;
+        if stalled && !self.stalled {
+            tracing::warn!("the VPN server does not answer: the tunnel is stalled");
+        } else if !stalled && self.stalled {
+            tracing::info!("the VPN server answers again");
+        }
+        self.stalled = stalled;
+        self.notice = notice;
+        if !stalled {
+            // The episode is over: a later stall may reconnect automatically once more.
+            self.auto_reconnect_done = false;
+        }
+        changed
+    }
+
+    /// Called by the helper watch while the tunnel is stalled: reconnects by itself, at most once
+    /// per stall episode, and only when connections fail rather than the server being silent
+    /// (see `decide_auto_reconnect`). True when a reconnect was made.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    pub async fn auto_reconnect(&mut self, token: u64, failing: bool) -> bool {
+        if self.tun_token() != Some(token) {
+            return false;
+        }
+        let since = self.last_auto_reconnect.map(|t| t.elapsed());
+        if !decide_auto_reconnect(self.stalled, failing, self.auto_reconnect_done, since) {
+            return false;
+        }
+        self.auto_reconnect_done = true;
+        self.last_auto_reconnect = Some(Instant::now());
+        let Some(profile) = self.state.selected_profile().cloned() else {
+            return false;
+        };
+        tracing::info!("the tunnel is stalled and connections fail: reconnecting");
+        if let Err(e) = self.reconnect_tun(&profile.server).await {
+            tracing::warn!("automatic reconnect: {e:#}");
+        }
+        true
+    }
+
+    /// A stalled session that is asked to connect: the helper re-resolves the server and dials the
+    /// addresses it finds, keeping TUN, routes and the kill switch (`Request::Reconnect`). On failure
+    /// the tunnel stays stalled and the helper's message is the error.
+    async fn reconnect_tun(&mut self, server: &veil_config::ServerConfig) -> Result<()> {
+        let req = veil_helper::Request::Reconnect { server: Box::new(server.clone()) };
+        let answer = tokio::task::spawn_blocking(move || helper_answer(veil_helper::call(&req)))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
+        match answer {
+            Ok(veil_helper::Response::Reconnected { endpoints, cached, .. }) => {
+                tracing::info!("reconnected: dialling {}", endpoints.join(", "));
+                self.stalled = false;
+                self.last_error = None;
+                self.notice = cached.then(|| cached_notice(&endpoints));
+                Ok(())
+            }
+            Ok(other) => {
+                let e = anyhow::anyhow!("unexpected answer from the helper: {other:?}");
+                self.last_error = Some(format!("{e:#}"));
+                Err(e)
+            }
+            Err(e) => {
+                self.last_error = Some(format!("{e:#}"));
+                Err(e)
+            }
+        }
     }
 
     /// Active (non-standby) helper TUN session token to watch without holding the core lock.
@@ -956,16 +1396,26 @@ impl Core {
         if self.tun_token() != Some(token) {
             return false;
         }
-        tracing::error!("the TUN helper stopped while connected: disconnecting");
-        self.disconnect().await;
+        tracing::error!("the TUN helper stopped while connected: dropping the session");
+        // Do not call disconnect(): it sends Stop, and Stop lifts the kill switch rules. The
+        // helper has already stopped its TUN, and the rules must stay until standby takes over.
+        self.drop_tun_locally();
         if self.standby_allowed() {
             self.start_in_standby().await;
-        }
-        self.last_error = Some(if self.standby {
-            "The TUN tunnel stopped unexpectedly. Kill switch kept VPN traffic blocked; connect again.".into()
+            if self.standby {
+                self.last_error = Some(
+                    "The TUN tunnel stopped unexpectedly. Kill switch kept VPN traffic blocked; connect again.".into(),
+                );
+            } else {
+                // start_in_standby has said why the block is not confirmed; the retry goes on.
+                self.prefix_last_error("The TUN tunnel stopped unexpectedly.");
+            }
         } else {
-            "The TUN tunnel stopped unexpectedly and Veil disconnected. Connect again.".into()
-        });
+            // Lift path L4: only with the kill switch off. The rules must go, or nothing could
+            // reach the network.
+            lift_kill_switch().await;
+            self.last_error = Some("The TUN tunnel stopped unexpectedly and Veil disconnected. Connect again.".into());
+        }
         true
     }
 
@@ -987,7 +1437,7 @@ impl Core {
     /// neither fakes TCP handshakes nor detours UDP through its tunnel.
     pub async fn ping_all(&mut self) -> Result<()> {
         let targets = self.state.profiles.iter().map(|p| (p.id, p.server.clone())).collect();
-        let results = measure(targets).await?;
+        let results = measure(targets, self.state.selected).await?;
         self.set_latencies(results);
         self.save()
     }
@@ -995,6 +1445,11 @@ impl Core {
     /// The servers among `ids` to measure with [`measure`], without holding the lock.
     pub fn ping_targets(&self, ids: &[Uuid]) -> Vec<(Uuid, veil_config::ServerConfig)> {
         self.state.profiles.iter().filter(|p| ids.contains(&p.id)).map(|p| (p.id, p.server.clone())).collect()
+    }
+
+    /// The selected profile (the connected one while a tunnel runs), for [`measure`].
+    pub fn selected_id(&self) -> Option<Uuid> {
+        self.state.selected
     }
 
     /// Stores what [`measure`] found (in memory; saved with the next change of settings).
@@ -1009,14 +1464,34 @@ impl Core {
 }
 
 /// One round trip to each server, all at once (`None`: no answer).
-pub async fn measure(targets: Vec<(Uuid, veil_config::ServerConfig)>) -> Result<Vec<(Uuid, Option<Duration>)>> {
+///
+/// While the kill switch holds (the helper's `block` is not "off"), this process may not resolve
+/// names: pf lets only root reach DNS. So only the `selected` server is measured, through the
+/// addresses the helper lets through; the others are skipped and keep their last value.
+pub async fn measure(
+    targets: Vec<(Uuid, veil_config::ServerConfig)>,
+    selected: Option<Uuid>,
+) -> Result<Vec<(Uuid, Option<Duration>)>> {
+    let status = tokio::task::spawn_blocking(veil_helper::status).await?.ok();
+    let guarded = status.as_ref().and_then(|s| s.block.as_deref()).is_some_and(|b| b != "off");
+    let fixed: Vec<std::net::SocketAddr> = status
+        .map(|s| s.endpoints.iter().filter_map(|e| e.parse().ok()).collect())
+        .unwrap_or_default();
     let pin = tokio::task::spawn_blocking(|| veil_engine::tun::physical_bypass().map(|(_, b)| b))
         .await?
         .ok();
     let mut set = tokio::task::JoinSet::new();
     for (id, server) in targets {
+        let known = if guarded {
+            if Some(id) != selected || fixed.is_empty() {
+                continue;
+            }
+            Some(fixed.clone())
+        } else {
+            None
+        };
         let pin = pin.clone();
-        set.spawn(async move { (id, ping(&server, pin).await) });
+        set.spawn(async move { (id, ping(&server, pin, known).await) });
     }
     let mut out = Vec::new();
     while let Some(r) = set.join_next().await {
@@ -1029,20 +1504,33 @@ pub async fn measure(targets: Vec<(Uuid, veil_config::ServerConfig)>) -> Result<
 
 /// One round trip to a server: the TCP handshake, or for Hysteria (UDP only)
 /// the QUIC-measured RTT of an authenticated connection. DNS time is excluded.
-async fn ping(server: &veil_config::ServerConfig, pin: Option<veil_proto::dial::Bypass>) -> Option<Duration> {
+/// `known`: the server's addresses from the helper, used instead of a DNS lookup (see [`measure`]).
+async fn ping(
+    server: &veil_config::ServerConfig,
+    pin: Option<veil_proto::dial::Bypass>,
+    known: Option<Vec<std::net::SocketAddr>>,
+) -> Option<Duration> {
     // A server on this Mac is unreachable through the physical interface.
     let local = server.address.eq_ignore_ascii_case("localhost")
         || server.address.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
     let pin = if local { None } else { pin };
     if let veil_config::Protocol::Hysteria2 { .. } = server.protocol {
         let mut client = veil_proto::hysteria::HysteriaClient::new(server).ok()?;
-        if let Some(pin) = pin {
+        if let Some(pin) = pin.clone() {
             client = client.pinned(pin);
+        }
+        if let Some(addrs) = known.clone() {
+            client = client.with_fixed(addrs);
         }
         return tokio::time::timeout(Duration::from_secs(5), client.probe()).await.ok()?.ok();
     }
-    let addr = veil_proto::Address::from_host(&server.address, server.port);
-    let ips = veil_proto::dial::resolve_with(&addr, pin.as_ref()).await.ok()?;
+    let ips = match known {
+        Some(addrs) => addrs,
+        None => {
+            let addr = veil_proto::Address::from_host(&server.address, server.port);
+            veil_proto::dial::resolve_with(&addr, pin.as_ref()).await.ok()?
+        }
+    };
     let target = veil_proto::Address::Socket(*ips.first()?);
     let start = Instant::now();
     let connect = veil_proto::dial::tcp_connect_with(&target, pin.as_ref());
@@ -1079,11 +1567,21 @@ impl Drop for ConnectingFlag {
 
 pub const TUN_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));
 
+/// Hiding the Dock icon (activation policy "accessory") exists on macOS only.
+pub const DOCK_ICON_AVAILABLE: bool = cfg!(target_os = "macos");
+
 /// Standby (kill switch) needs the TUN in the privileged helper: macOS and Linux.
 pub const STANDBY_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 const STANDBY_LOST_MSG: &str = "Standby ended: the TUN helper stopped. Rule sites are no longer blocked.";
+
+/// Start of the message for a kill switch block that the helper has not confirmed (macOS and Linux).
+#[cfg_attr(windows, allow(dead_code))]
+const BLOCK_UNCONFIRMED: &str = "The kill switch is on, but Veil has not confirmed that traffic is blocked";
+
+/// The helper lost its standby, but the kill switch rules are still in the packet filter.
+const KILL_SWITCH_HOLDS_MSG: &str = "The VPN connection stopped. The kill switch keeps traffic blocked: connect again, or turn the kill switch off to restore the network.";
 
 /// How often the app asks the helper whether the standby still holds.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
@@ -1096,8 +1594,9 @@ const STANDBY_MAX_FAILURES: u32 = 2;
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StandbyReply {
-    /// The helper answered.
-    Status { running: bool, standby: bool },
+    /// The helper answered. `stalled`: the VPN does not answer (see `Core::note_health`);
+    /// `cached`: the server is dialled at a last known address, not a fresh resolution.
+    Status { running: bool, standby: bool, stalled: bool, cached: bool },
     /// No answer: not reachable, an error, a timeout.
     Failed,
 }
@@ -1115,7 +1614,7 @@ pub enum StandbyVerdict {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub fn standby_check(reply: StandbyReply, failures: u32) -> (StandbyVerdict, u32) {
     match reply {
-        StandbyReply::Status { running: true, standby: true } => (StandbyVerdict::Holds, 0),
+        StandbyReply::Status { running: true, standby: true, .. } => (StandbyVerdict::Holds, 0),
         StandbyReply::Status { .. } => (StandbyVerdict::Lost, 0),
         StandbyReply::Failed => {
             let failures = failures.saturating_add(1);
@@ -1130,7 +1629,8 @@ pub fn standby_check(reply: StandbyReply, failures: u32) -> (StandbyVerdict, u32
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub fn tun_check(reply: StandbyReply, failures: u32) -> (StandbyVerdict, u32) {
     match reply {
-        StandbyReply::Status { running: true, standby: false } => (StandbyVerdict::Holds, 0),
+        // A stall is not "lost": the session still runs and the helper still holds it.
+        StandbyReply::Status { running: true, standby: false, .. } => (StandbyVerdict::Holds, 0),
         StandbyReply::Status { .. } => (StandbyVerdict::Lost, 0),
         StandbyReply::Failed => {
             let failures = failures.saturating_add(1);
@@ -1148,108 +1648,131 @@ fn helper_ok(resp: veil_helper::Response) -> Result<()> {
     }
 }
 
-/// The connection as far as the kill switch is concerned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Session {
-    Off,
-    Running,
-    /// TUN up, VPN traffic refused.
-    Standby,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UserEvent {
-    Connect,
-    /// The user's "Disconnect".
-    Disconnect,
-    /// The app is quitting.
-    Quit,
-    /// Mode or kill switch changed.
-    SettingsChanged,
-}
-
-/// What to do with the helper.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Step {
-    Nothing,
-    /// A new session (`Start`).
-    Start,
-    /// `Standby { on: false }` (after an `Update`).
-    Resume,
-    /// `Standby { on: true }`; on failure a full stop.
-    EnterStandby,
-    /// Full `Stop`: tunnel, routes and DNS removed.
-    Stop,
-    /// `Stop`, then `Start`.
-    Restart,
-}
-
-/// The kill switch decisions, free of I/O. `standby_allowed`: kill switch on, TUN mode,
-/// TUN in the helper (see `Core::standby_allowed`).
-fn plan(session: Session, event: UserEvent, standby_allowed: bool) -> Step {
-    use {Session as S, Step as T, UserEvent as E};
-    match (event, session) {
-        (E::Connect, S::Off) => T::Start,
-        (E::Connect, S::Running) => T::Nothing,
-        (E::Connect, S::Standby) if standby_allowed => T::Resume,
-        (E::Connect, S::Standby) => T::Restart,
-        (E::Disconnect, S::Running) if standby_allowed => T::EnterStandby,
-        (E::Disconnect, S::Running) => T::Stop,
-        (E::Disconnect, S::Standby) if standby_allowed => T::Nothing,
-        (E::Disconnect, S::Standby) => T::Stop,
-        (E::Disconnect, S::Off) => T::Nothing,
-        (E::Quit, S::Off) => T::Nothing,
-        (E::Quit, _) => T::Stop,
-        (E::SettingsChanged, S::Standby) if !standby_allowed => T::Stop,
-        (E::SettingsChanged, _) => T::Nothing,
-    }
-}
-
-/// Windows: elevation check, UAC restart and the wintun.dll check.
+/// Windows: the helper service (install, current-check) and the wintun.dll check.
 #[cfg(windows)]
 mod win {
     use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
     use std::ptr::null_mut;
+    use std::time::Duration;
 
     use anyhow::{Context, Result, bail};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
-    /// Whether this process runs with an elevated (administrator) token.
-    pub fn is_elevated() -> bool {
-        unsafe {
-            let mut token: HANDLE = null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return false;
+    /// The installed helper must be the one this app ships. When it is missing, not running or
+    /// not that build, the installer runs elevated (one administrator prompt) for this user. A
+    /// declined prompt is an error: the caller starts nothing.
+    pub fn ensure_helper(shipped: &Path) -> Result<()> {
+        if veil_helper::is_current(shipped) {
+            return Ok(());
+        }
+        let sid = current_user_sid()?;
+        let args = super::install_args(&sid).context("the user's SID has an unexpected form")?;
+        tracing::info!("installing the helper from {}", shipped.display());
+        run_installer(shipped, &args)?;
+        // The service starts a moment after the installer exits: give it a few seconds to answer.
+        let running = (0..10).any(|_| {
+            if veil_helper::is_current(shipped) {
+                return true;
             }
-            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-            let mut returned = 0u32;
-            let ok = GetTokenInformation(
-                token,
-                TokenElevation,
-                (&raw mut elevation).cast(),
-                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-                &mut returned,
-            );
-            CloseHandle(token);
-            ok != 0 && elevation.TokenIsElevated != 0
+            std::thread::sleep(Duration::from_millis(500));
+            false
+        });
+        if running {
+            Ok(())
+        } else {
+            bail!("The Veil helper is not running: it did not start after it was installed. Connect again to retry.")
         }
     }
 
-    /// Starts this exe again through the UAC prompt, asking it to connect in TUN mode.
-    pub fn relaunch_elevated() -> Result<()> {
-        // The new copy waits for this process to exit before it opens its WebView
-        // (the user data folder cannot be shared between elevation levels).
-        let args = format!("{} {}={}", super::CONNECT_TUN_ARG, super::AFTER_PID_ARG, std::process::id());
-        match run_as_admin(&args)? {
-            c if c > 32 => Ok(()),
-            // SE_ERR_ACCESSDENIED: the UAC prompt was declined.
-            5 => bail!("Administrator permission was declined; TUN mode cannot start without it"),
-            c => bail!("could not restart Veil as administrator (error {c})"),
+    /// Runs `shipped` with `args` through the UAC prompt (`runas`), hidden, and waits for it to
+    /// exit. A declined prompt, and an installer that fails, are errors.
+    fn run_installer(shipped: &Path, args: &str) -> Result<()> {
+        let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let verb = wide(std::ffi::OsStr::new("runas"));
+        let file = wide(shipped.as_os_str());
+        let params = wide(std::ffi::OsStr::new(args));
+        // The installer starts in the folder it lives in, like the elevated copies of the app.
+        let dir = shipped.parent().map(|d| wide(d.as_os_str()));
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.lpDirectory = dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
+        info.nShow = SW_HIDE;
+        // The UAC prompt blocks until answered: the caller keeps this off the async workers.
+        if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            let code = unsafe { GetLastError() };
+            if code == ERROR_CANCELLED {
+                bail!(
+                    "The Veil helper is not running. Administrator permission was declined, so it was not installed; \
+                     TUN mode cannot start without it. Connect again and approve the prompt to install and start it."
+                );
+            }
+            bail!("could not start the Veil helper installer (error {code})");
         }
+        let process = info.hProcess;
+        if process.is_null() {
+            bail!("could not start the Veil helper installer");
+        }
+        let mut code = 0u32;
+        let exited = unsafe {
+            WaitForSingleObject(process, INFINITE);
+            GetExitCodeProcess(process, &mut code)
+        };
+        unsafe { CloseHandle(process) };
+        if exited == 0 {
+            bail!("could not read the result of the Veil helper installer");
+        }
+        if code != 0 {
+            bail!("the Veil helper installer failed (exit code {code})");
+        }
+        Ok(())
+    }
+
+    /// The SID of the user this process runs as, in its text form (`S-1-5-21-…`).
+    pub fn current_user_sid() -> Result<String> {
+        let mut token: HANDLE = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            bail!("cannot read this process's token (error {})", unsafe { GetLastError() });
+        }
+        let sid = user_sid_text(token);
+        unsafe { CloseHandle(token) };
+        sid
+    }
+
+    /// The `TokenUser` of `token` as SID text.
+    fn user_sid_text(token: HANDLE) -> Result<String> {
+        let mut needed = 0u32;
+        // The first call only reports the size (it fails with "insufficient buffer" by design).
+        unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed) };
+        if needed == 0 {
+            bail!("cannot size the process token (error {})", unsafe { GetLastError() });
+        }
+        // u64 storage: TOKEN_USER needs pointer alignment.
+        let size = needed;
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        if unsafe { GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), size, &mut needed) } == 0 {
+            bail!("cannot read the process token (error {})", unsafe { GetLastError() });
+        }
+        let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+        let mut text: *mut u16 = null_mut();
+        if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 {
+            bail!("cannot convert the user's SID (error {})", unsafe { GetLastError() });
+        }
+        let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+        let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+        unsafe { LocalFree(text.cast()) };
+        Ok(sid)
     }
 
     /// Starts an elevated copy of this exe that only removes what a dead TUN session
@@ -1289,6 +1812,16 @@ mod win {
     }
 }
 
+/// The arguments of the elevated helper installer for the user with `sid`: `--install --sid <SID>`.
+/// None unless `sid` is a well-formed SID text (`S-1-` and digit groups), so no other text reaches
+/// the command line of the elevated process.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn install_args(sid: &str) -> Option<String> {
+    let rest = sid.strip_prefix("S-1-")?;
+    let well_formed = rest.split('-').all(|group| !group.is_empty() && group.bytes().all(|b| b.is_ascii_digit()));
+    well_formed.then(|| format!("--install --sid {sid}"))
+}
+
 /// Command-line flag of the elevated copy: connect in TUN mode as soon as the UI is up.
 pub const CONNECT_TUN_ARG: &str = "--connect-tun";
 
@@ -1313,12 +1846,7 @@ pub fn wants_tun_cleanup<I: IntoIterator<Item = String>>(args: I) -> bool {
     args.into_iter().any(|a| a == TUN_CLEANUP_ARG)
 }
 
-/// Command-line flag of the elevated copy: `--after-pid=N`, wait for process N (the copy
-/// that started us) to exit before touching the WebView.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub const AFTER_PID_ARG: &str = "--after-pid";
-
-/// The pid given with `--after-pid=N`, if any.
+/// The pid given with `--after-pid=N` (an older elevated copy waits for that process to exit), if any.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn after_pid<I: IntoIterator<Item = String>>(args: I) -> Option<u32> {
     args.into_iter().find_map(|a| a.strip_prefix("--after-pid=")?.parse().ok())
@@ -1344,8 +1872,28 @@ impl Core {
     }
 }
 
-/// The helper ships next to the app binary (Contents/MacOS in the bundle).
+/// Lifts the helper's kill switch rules by sending `Stop`, which also tears down a TUN if one
+/// runs. Failures are logged, not shown. Every call site is a lift path, and its condition:
+/// - L1 `set_kill_switch(false)` with nothing connected: the user turned the kill switch off;
+/// - Q `quit` with the kill switch enforced, "keep block on quit" off and nothing connected: an
+///   explicit quit;
+/// - L4 `tun_lost` with the kill switch off: no standby wanted any more.
+///
+/// Nothing else sends `Stop` (see `disconnect`). The update path never lifts (path R), and neither
+/// does "keep block on quit" (`Release`, see `quit`) or the boot block settings (`Persist`).
 #[cfg(not(windows))]
+async fn lift_kill_switch() {
+    match tokio::task::spawn_blocking(|| veil_helper::call(&veil_helper::Request::Stop)).await {
+        Ok(Err(e)) => tracing::warn!("lifting the kill switch: {e:#}"),
+        Err(e) => tracing::warn!("lifting the kill switch: {e}"),
+        Ok(Ok(_)) => {}
+    }
+}
+
+#[cfg(windows)]
+async fn lift_kill_switch() {}
+
+/// The helper ships next to the app binary (Contents/MacOS in the bundle; beside Veil.exe on Windows).
 fn helper_binary() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().context("no exe dir")?;
@@ -1353,7 +1901,7 @@ fn helper_binary() -> Result<PathBuf> {
         dir.join(format!("veil-helper{}", std::env::consts::EXE_SUFFIX)),
         // Dev-only fallback: never run a binary found via a relative path as root in release builds.
         #[cfg(debug_assertions)]
-        dir.join("../../target/release/veil-helper"),
+        dir.join(format!("../../target/release/veil-helper{}", std::env::consts::EXE_SUFFIX)),
     ] {
         if candidate.exists() {
             return Ok(candidate);
@@ -1362,68 +1910,229 @@ fn helper_binary() -> Result<PathBuf> {
     bail!("veil-helper not found next to {}", exe.display())
 }
 
+/// The kill switch options (boot block, keep block on quit, GitHub exception) use the helper's
+/// packet filter rules and requests: pf on macOS, nftables on Linux.
+const BOOT_BLOCK_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+
+/// The helper's answer as a result. An `Error` answer is shown as the helper's text; an older
+/// helper that does not know a request gets the "reinstall" advice (`error_text`). Nothing falls
+/// back to `Stop` because of it.
+fn helper_answer(call: Result<veil_helper::Response>) -> Result<veil_helper::Response> {
+    match call? {
+        veil_helper::Response::Error { message } => bail!("{}", veil_helper::error_text(&message)),
+        other => Ok(other),
+    }
+}
+
+/// Keeps the block when Veil quits: the helper stops the tunnel and holds the rules (`Release`,
+/// which never flushes). Only `quit`, with "keep block on quit" on.
+async fn release_kill_switch() -> Result<()> {
+    tokio::task::spawn_blocking(|| helper_answer(veil_helper::call(&veil_helper::Request::Release)).map(drop)).await?
+}
+
+/// Arms (`armed`, with the server whose addresses the boot block caches) or disarms the helper's
+/// boot block. Arming names the app bundle, which the helper checks at boot.
+///
+/// The cache path is not sent: the helper picks the platform's path (`killswitch.json` under its
+/// own state folder on each OS), so this request is the same on macOS and Linux.
+async fn persist_boot_block(armed: bool, server: Option<veil_config::ServerConfig>) -> Result<()> {
+    let bundle = if armed { Some(app_bundle()?) } else { None };
+    tokio::task::spawn_blocking(move || {
+        let req = veil_helper::Request::Persist { armed, server: server.map(Box::new), bundle };
+        helper_answer(veil_helper::call(&req)).map(drop)
+    })
+    .await?
+}
+
+/// Sets the helper's GitHub exception. The flag lives in the helper's memory, so the app sends
+/// it at every start.
+async fn send_github_direct(on: bool) -> Result<()> {
+    tokio::task::spawn_blocking(move || helper_answer(veil_helper::call(&veil_helper::Request::GithubDirect { on })).map(drop))
+        .await?
+}
+
+/// Installs the helper when it is missing or not the one this app ships. Asks for the
+/// administrator password, as connecting in TUN mode does.
+#[cfg(not(windows))]
+async fn ensure_helper() -> Result<()> {
+    let helper = helper_binary()?;
+    let shipped = helper.clone();
+    if !tokio::task::spawn_blocking(move || veil_helper::is_current(&shipped)).await? {
+        tracing::info!("installing helper from {}", helper.display());
+        tokio::task::spawn_blocking(move || veil_helper::install(&helper))
+            .await?
+            .context("could not install the helper")?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn ensure_helper() -> Result<()> {
+    bail!("the kill switch helper does not exist on Windows")
+}
+
+/// Updates direct: the helper downloads `url` into its update folder as `name` (it checks the URL
+/// itself: https, and one of the three GitHub hosts) and the bytes are read here. The GitHub
+/// exception is set first, because the download needs it. Blocking: call it off the async
+/// workers. The caller checks the update's signature.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn fetch_github(url: &str, name: &str) -> Result<Vec<u8>> {
+    helper_answer(veil_helper::call(&veil_helper::Request::GithubDirect { on: true }))?;
+    let req = veil_helper::Request::FetchGithub { url: url.to_string(), name: name.to_string() };
+    match helper_answer(veil_helper::call(&req))? {
+        veil_helper::Response::Fetched { path, bytes } => {
+            let data = std::fs::read(&path).with_context(|| format!("cannot read the download the helper saved ({path})"))?;
+            if data.len() as u64 != bytes {
+                bail!("the download the helper saved is incomplete ({} of {bytes} bytes)", data.len());
+            }
+            Ok(data)
+        }
+        other => bail!("unexpected answer from the helper: {other:?}"),
+    }
+}
+
+/// The app bundle (`Veil.app`) that `exe` runs from: `<bundle>/Contents/MacOS/<exe>`. None for a
+/// copy outside a bundle, and for one that macOS runs from a randomized read-only location (App
+/// Translocation): its path would not exist at boot.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn bundle_of(exe: &Path) -> Option<&Path> {
+    if exe.components().any(|c| c.as_os_str() == "AppTranslocation") {
+        return None;
+    }
+    let macos = exe.parent().filter(|p| p.file_name().is_some_and(|n| n == "MacOS"))?;
+    let contents = macos.parent().filter(|p| p.file_name().is_some_and(|n| n == "Contents"))?;
+    contents.parent().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+}
+
+/// The bundle path of this copy, for the boot block (macOS: the `.app` bundle).
+#[cfg(not(target_os = "linux"))]
+fn app_bundle() -> Result<String> {
+    let exe = std::env::current_exe().context("cannot find Veil's own path")?;
+    let bundle = bundle_of(&exe).context(
+        "Block after reboot needs Veil in the Applications folder: move Veil there, open it from there and try again",
+    )?;
+    bundle.to_str().map(str::to_string).context("the app bundle path is not valid text")
+}
+
+/// The app path of this copy, for the boot block (Linux).
+#[cfg(target_os = "linux")]
+fn app_bundle() -> Result<String> {
+    let exe = std::env::current_exe().context("cannot find Veil's own path")?;
+    let appimage = std::env::var("APPIMAGE").ok();
+    linux_app_path(appimage.as_deref(), &exe)
+}
+
+/// Linux: the path the boot block names. `$APPIMAGE` is the AppImage file itself, set by its
+/// runtime, and is used when it is set; otherwise the running binary. The AppImage's own mount
+/// (`/tmp/.mount_*`) is gone after every boot, so a path under it is refused, never sent.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_app_path(appimage: Option<&str>, exe: &Path) -> Result<String> {
+    let path = appimage.filter(|p| !p.is_empty()).map(Path::new).unwrap_or(exe);
+    let text = path.to_str().context("the app path is not valid text")?;
+    if text.starts_with("/tmp/.mount_") {
+        bail!(
+            "Block after reboot needs Veil run from its AppImage file or an installed copy: open the AppImage itself and try again"
+        );
+    }
+    Ok(text.to_string())
+}
+
+#[cfg(test)]
+mod kill_switch_option_tests {
+    use std::path::Path;
+
+    use super::{bundle_of, helper_answer, linux_app_path};
+
+    #[test]
+    fn helper_error_answers_become_errors_with_the_helper_text() {
+        use veil_helper::{Response, error_text};
+        let ok = helper_answer(Ok(Response::Ok));
+        assert!(matches!(ok, Ok(Response::Ok)));
+        // An older helper that does not know the request: the reinstall advice, never a silent Stop.
+        let old = format!("{} unknown variant `release`", veil_helper::BAD_REQUEST);
+        let err = helper_answer(Ok(Response::Error { message: old.clone() })).unwrap_err().to_string();
+        assert_eq!(err, error_text(&old));
+        assert!(err.contains("different version of Veil"), "{err}");
+        assert!(helper_answer(Ok(Response::Error { message: "not running".into() })).is_err());
+        assert!(helper_answer(Err(anyhow::anyhow!("no socket"))).is_err());
+    }
+
+    #[test]
+    fn boot_block_names_only_an_app_bundle() {
+        assert_eq!(
+            bundle_of(Path::new("/Applications/Veil.app/Contents/MacOS/veil-app")),
+            Some(Path::new("/Applications/Veil.app"))
+        );
+        assert_eq!(bundle_of(Path::new("/Users/me/target/release/veil-app")), None);
+        assert_eq!(bundle_of(Path::new("/x/Veil/Contents/MacOS/veil-app")), None);
+        let translocated = Path::new("/private/var/folders/x/T/AppTranslocation/ABC/d/Veil.app/Contents/MacOS/veil-app");
+        assert_eq!(bundle_of(translocated), None);
+    }
+
+    #[test]
+    fn linux_boot_block_names_the_appimage_file_never_its_mount() {
+        let exe = Path::new("/usr/bin/veil-app");
+        // The AppImage runtime sets APPIMAGE to the file; the mounted copy is never named.
+        assert_eq!(
+            linux_app_path(
+                Some("/home/me/Apps/Veil.AppImage"),
+                Path::new("/tmp/.mount_VeilAbC/usr/bin/veil-app"),
+            )
+            .unwrap(),
+            "/home/me/Apps/Veil.AppImage"
+        );
+        // Not an AppImage: the running binary.
+        assert_eq!(linux_app_path(None, exe).unwrap(), "/usr/bin/veil-app");
+        assert_eq!(linux_app_path(Some(""), exe).unwrap(), "/usr/bin/veil-app");
+        // Run from a mount with no APPIMAGE: refused, so no path that is gone at boot is sent.
+        assert!(linux_app_path(None, Path::new("/tmp/.mount_VeilAbC/usr/bin/veil-app")).is_err());
+        assert!(linux_app_path(Some("/tmp/.mount_VeilAbC/Veil.AppImage"), exe).is_err());
+    }
+
+    #[test]
+    fn block_after_reboot_keeps_login_start_on() {
+        use veil_config::store::Store;
+        let dir = std::env::temp_dir().join(format!("veil-boot-block-{}", uuid::Uuid::new_v4()));
+        let mut core = super::Core::open_store(Store::open(&dir).unwrap()).unwrap();
+        core.state.settings.block_after_reboot = true;
+        // Refused before anything is changed: the login item and the setting stay as they are.
+        assert!(core.set_launch_at_login(false).is_err());
+        assert!(!core.state.settings.launch_at_login);
+        let snap = serde_json::to_value(core.snapshot()).unwrap();
+        assert_eq!(snap["launch_at_login"], true);
+        assert_eq!(snap["block_after_reboot"], true);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod standby_tests {
-    use super::{Session, Step, UserEvent, plan};
-
-    #[test]
-    fn disconnect_goes_to_standby_only_with_the_kill_switch() {
-        assert_eq!(plan(Session::Running, UserEvent::Disconnect, true), Step::EnterStandby);
-        assert_eq!(plan(Session::Running, UserEvent::Disconnect, false), Step::Stop);
-        assert_eq!(plan(Session::Off, UserEvent::Disconnect, true), Step::Nothing);
-        assert_eq!(plan(Session::Off, UserEvent::Disconnect, false), Step::Nothing);
-        // Already off (standby): a second click changes nothing; without permission it stops.
-        assert_eq!(plan(Session::Standby, UserEvent::Disconnect, true), Step::Nothing);
-        assert_eq!(plan(Session::Standby, UserEvent::Disconnect, false), Step::Stop);
-    }
-
-    #[test]
-    fn connect_resumes_from_standby() {
-        assert_eq!(plan(Session::Off, UserEvent::Connect, true), Step::Start);
-        assert_eq!(plan(Session::Off, UserEvent::Connect, false), Step::Start);
-        assert_eq!(plan(Session::Running, UserEvent::Connect, true), Step::Nothing);
-        assert_eq!(plan(Session::Standby, UserEvent::Connect, true), Step::Resume);
-        assert_eq!(plan(Session::Standby, UserEvent::Connect, false), Step::Restart);
-    }
-
-    #[test]
-    fn quit_always_stops() {
-        for allowed in [true, false] {
-            assert_eq!(plan(Session::Running, UserEvent::Quit, allowed), Step::Stop);
-            assert_eq!(plan(Session::Standby, UserEvent::Quit, allowed), Step::Stop);
-            assert_eq!(plan(Session::Off, UserEvent::Quit, allowed), Step::Nothing);
-        }
-    }
-
-    #[test]
-    fn settings_change_ends_a_standby_that_is_no_longer_allowed() {
-        // Mode switched to Proxy, or the kill switch turned off.
-        assert_eq!(plan(Session::Standby, UserEvent::SettingsChanged, false), Step::Stop);
-        assert_eq!(plan(Session::Standby, UserEvent::SettingsChanged, true), Step::Nothing);
-        // A running or stopped session is left to the mode switch itself.
-        for allowed in [true, false] {
-            assert_eq!(plan(Session::Running, UserEvent::SettingsChanged, allowed), Step::Nothing);
-            assert_eq!(plan(Session::Off, UserEvent::SettingsChanged, allowed), Step::Nothing);
-        }
+    /// Helper answers as the watch sees them; `stalled` and `cached` play no part in standby.
+    fn status(running: bool, standby: bool) -> super::StandbyReply {
+        super::StandbyReply::Status { running, standby, stalled: false, cached: false }
     }
 
     #[test]
     fn standby_holds_while_the_helper_says_so() {
         use super::{StandbyReply as R, StandbyVerdict as V, standby_check};
-        let ok = R::Status { running: true, standby: true };
+        let ok = status(true, true);
         assert_eq!(standby_check(ok, 0), (V::Holds, 0));
         // A good answer clears an earlier failure.
         assert_eq!(standby_check(ok, 1), (V::Holds, 0));
+        assert_eq!(
+            standby_check(R::Status { running: true, standby: true, stalled: true, cached: true }, 0),
+            (V::Holds, 0)
+        );
     }
 
     #[test]
     fn standby_ends_on_a_plain_answer_that_it_is_gone() {
-        use super::{StandbyReply as R, StandbyVerdict as V, standby_check};
+        use super::{StandbyVerdict as V, standby_check};
         // Helper restarted or its TUN loop died: not running.
-        assert_eq!(standby_check(R::Status { running: false, standby: false }, 0), (V::Lost, 0));
-        assert_eq!(standby_check(R::Status { running: false, standby: true }, 0), (V::Lost, 0));
+        assert_eq!(standby_check(status(false, false), 0), (V::Lost, 0));
+        assert_eq!(standby_check(status(false, true), 0), (V::Lost, 0));
         // Running, but letting VPN traffic through: not the standby the UI shows.
-        assert_eq!(standby_check(R::Status { running: true, standby: false }, 0), (V::Lost, 0));
+        assert_eq!(standby_check(status(true, false), 0), (V::Lost, 0));
     }
 
     #[test]
@@ -1434,9 +2143,44 @@ mod standby_tests {
         assert_eq!(standby_check(R::Failed, n), (V::Lost, 2));
         // Failure, answer, failure: never two in a row.
         let (_, n) = standby_check(R::Failed, 0);
-        let (_, n) = standby_check(R::Status { running: true, standby: true }, n);
+        let (_, n) = standby_check(status(true, true), n);
         assert_eq!(standby_check(R::Failed, n), (V::Holds, 1));
         assert_eq!(standby_check(R::Failed, u32::MAX), (V::Lost, u32::MAX));
+    }
+
+    /// A stalled active TUN is still held by the helper: the watch does not call it lost.
+    #[test]
+    fn a_stall_is_not_a_lost_tun() {
+        use super::{StandbyReply as R, StandbyVerdict as V, tun_check};
+        let stalled = |running, cached| R::Status { running, standby: false, stalled: true, cached };
+        assert_eq!(tun_check(stalled(true, false), 0), (V::Holds, 0));
+        assert_eq!(tun_check(stalled(true, true), 0), (V::Holds, 0));
+        assert_eq!(tun_check(stalled(false, false), 0), (V::Lost, 0));
+    }
+
+    /// The stall belongs to one active TUN session: a report for another session changes nothing,
+    /// and the snapshot shows the stall and its note.
+    #[test]
+    fn stall_is_per_session_and_shown() {
+        use crate::plan::Session;
+        use veil_config::store::Store;
+        let dir = std::env::temp_dir().join(format!("veil-stall-{}", uuid::Uuid::new_v4()));
+        let mut core = super::Core::open_store(Store::open(&dir).unwrap()).unwrap();
+        core.conn = Some(super::Conn::Tun);
+        core.tun_epoch = 1;
+        let token = core.tun_token().unwrap();
+        assert!(core.note_health(token, true, Some("a note".into())));
+        assert_eq!(core.session(), Session::Stalled);
+        let snap = serde_json::to_value(core.snapshot()).unwrap();
+        assert_eq!((snap["connected"].as_bool(), snap["stalled"].as_bool()), (Some(true), Some(true)));
+        assert_eq!(snap["notice"], "a note");
+        // A report for another session changes nothing.
+        assert!(!core.note_health(token + 1, false, None));
+        assert!(core.stalled);
+        // On standby a stall does not apply: the session is standby.
+        core.standby = true;
+        assert_eq!(core.session(), Session::Standby);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A check that saw an old standby must not end a new one, nor a session not on standby.
@@ -1495,6 +2239,7 @@ mod standby_tests {
     /// The whole decision through `Core`: which sessions may go on standby.
     #[test]
     fn standby_allowed_needs_kill_switch_and_tun() {
+        use crate::plan::Session;
         use veil_config::store::{ConnectionMode, Store};
         let dir = std::env::temp_dir().join(format!("veil-standby-{}", uuid::Uuid::new_v4()));
         let mut core = super::Core::open_store(Store::open(&dir).unwrap()).unwrap();
@@ -1514,11 +2259,26 @@ mod standby_tests {
         assert_eq!(snap["kill_switch"], true);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// The background retry runs only while the kill switch is on in TUN mode and nothing is connected.
+    #[test]
+    fn block_missing_only_with_the_kill_switch_in_tun_mode() {
+        use veil_config::store::{ConnectionMode, Store};
+        let dir = std::env::temp_dir().join(format!("veil-block-missing-{}", uuid::Uuid::new_v4()));
+        let mut core = super::Core::open_store(Store::open(&dir).unwrap()).unwrap();
+        core.state.settings.mode = ConnectionMode::Proxy;
+        assert!(!core.block_missing(), "kill switch off");
+        core.state.settings.kill_switch = true;
+        assert!(!core.block_missing(), "kill switch on, but not TUN mode");
+        core.state.settings.mode = ConnectionMode::Tun;
+        assert_eq!(core.block_missing(), super::STANDBY_AVAILABLE);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]
 mod arg_tests {
-    use super::{after_pid, wants_connect_tun, wants_tun_cleanup};
+    use super::{after_pid, install_args, wants_connect_tun, wants_tun_cleanup};
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
@@ -1545,6 +2305,19 @@ mod arg_tests {
         assert_eq!(after_pid(args(&["--after-pid=x"])), None);
         assert_eq!(after_pid(args(&["--after-pid"])), None);
         assert_eq!(after_pid(args(&[])), None);
+    }
+
+    #[test]
+    fn installer_arguments_take_only_a_sid_text() {
+        assert_eq!(
+            install_args("S-1-5-21-1000-2000-3000-1001").as_deref(),
+            Some("--install --sid S-1-5-21-1000-2000-3000-1001")
+        );
+        assert_eq!(install_args("S-1-5-18").as_deref(), Some("--install --sid S-1-5-18"));
+        let bad = ["", "S-1-", "s-1-5-18", "S-1-5-21-x", "S-1-5-18 --uninstall", "S-1-5-18\"", "S-1-5--18", "S-1-5-18-"];
+        for text in bad {
+            assert_eq!(install_args(text), None, "{text:?}");
+        }
     }
 }
 

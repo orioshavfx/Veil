@@ -270,8 +270,8 @@ pub async fn check_update(app: AppHandle) -> Result<UpdateStatus, String> {
     Ok(updates.status(&app))
 }
 
-/// Downloads the update, checks its signature, stops the VPN like Quit, installs it and
-/// restarts the app.
+/// Downloads the update, checks its signature, quits for the restart (the VPN stops like on Quit,
+/// except that a kill switch block is kept), installs it and restarts the app.
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> Result<(), String> {
@@ -292,8 +292,8 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
             }
             Err(e) => {
                 tracing::warn!("update not installed: {e}");
-                // From `Stopping` on the VPN was stopped (`Core::quit`) under the core lock,
-                // which `install` released when it returned.
+                // From `Stopping` on the VPN was let go for the restart (`Core::prepare_restart`) under
+                // the core lock, which `install` released when it returned.
                 let vpn_stopped = matches!(updates.gate.phase(), Phase::Stopping | Phase::Installing);
                 drop(ticket);
                 emit_progress(&app, Phase::Idle, 0, None);
@@ -364,6 +364,8 @@ mod mac {
     const CORE_WAIT: Duration = Duration::from_secs(10);
     const CONNECTING_MSG: &str = "Veil is connecting. Install the update when it has finished.";
     const BUSY: &str = "Veil is busy (connecting or updating). Try again when it has finished.";
+    const WAITS_FOR_VPN_MSG: &str = "The update waits for the VPN connection. With the kill switch on, the update downloads \
+         through the VPN: connect, then install the update.";
     const PERMISSION_DENIED: &str = "Administrator permission was denied or the password prompt was cancelled, so the update was not installed. \
          Try again, or install the update by hand from the releases page.";
 
@@ -396,6 +398,24 @@ mod mac {
         }
     }
 
+    /// Name of the package the helper saves an update under (its update folder).
+    const PACKAGE_NAME: &str = "Veil.app.tar.gz";
+
+    /// With "updates direct" on: the helper downloads the package from GitHub (its three hosts
+    /// only, as root; see `core::fetch_github`). The signature is checked with the plugin's own
+    /// `verify`, the same check its `download` makes.
+    async fn fetch_direct(update: &Update) -> Result<Vec<u8>, String> {
+        let url = update.download_url.to_string();
+        let fetch = tokio::task::spawn_blocking(move || crate::core::fetch_github(&url, PACKAGE_NAME));
+        let bytes = tokio::time::timeout(DOWNLOAD_TIMEOUT, fetch)
+            .await
+            .map_err(|_| "The download timed out. Check your internet connection and try again.".to_string())?
+            .map_err(|e| format!("Update failed: {e}"))?
+            .map_err(|e| format!("{e:#}"))?;
+        update.verify(&bytes).map_err(|e| explain(&e))?;
+        Ok(bytes)
+    }
+
     pub async fn install(app: &AppHandle, ticket: &Ticket<'_>) -> Result<(), String> {
         // Before anything is downloaded or stopped: can this copy of Veil be replaced at all?
         let exe = std::env::current_exe().map_err(|e| format!("Update failed: cannot find Veil's own path ({e})."))?;
@@ -406,46 +426,59 @@ mod mac {
         if crate::core::CONNECTING.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(CONNECTING_MSG.into());
         }
-        drop(tokio::time::timeout(CORE_WAIT, core.lock()).await.map_err(|_| BUSY)?);
+        let direct = {
+            let c = tokio::time::timeout(CORE_WAIT, core.lock()).await.map_err(|_| BUSY)?;
+            // With the kill switch on, the download goes through the running VPN: the block refuses every other route.
+            if c.update_waits_for_vpn() {
+                return Err(WAITS_FOR_VPN_MSG.into());
+            }
+            c.state.settings.updates_direct
+        };
 
         let mut update = find(app).await?.ok_or("Veil is already up to date.")?;
         update.timeout = Some(DOWNLOAD_TIMEOUT);
         tracing::info!("downloading update {}", update.version);
         emit_progress(app, Phase::Downloading, 0, None);
-        let mut downloaded = 0u64;
-        let mut shown = 0u64;
-        let bytes = tokio::time::timeout(
-            DOWNLOAD_TIMEOUT,
-            update.download(
-                |chunk, total| {
-                    downloaded += chunk as u64;
-                    if downloaded - shown >= 256 * 1024 || Some(downloaded) == total {
-                        shown = downloaded;
-                        emit_progress(app, Phase::Downloading, downloaded, total);
-                    }
-                },
-                || {},
-            ),
-        )
-        .await
-        .map_err(|_| "The download timed out. Check your internet connection and try again.".to_string())?
-        .map_err(|e| explain(&e))?;
+        let bytes = if direct {
+            fetch_direct(&update).await?
+        } else {
+            let mut downloaded = 0u64;
+            let mut shown = 0u64;
+            tokio::time::timeout(
+                DOWNLOAD_TIMEOUT,
+                update.download(
+                    |chunk, total| {
+                        downloaded += chunk as u64;
+                        if downloaded - shown >= 256 * 1024 || Some(downloaded) == total {
+                            shown = downloaded;
+                            emit_progress(app, Phase::Downloading, downloaded, total);
+                        }
+                    },
+                    || {},
+                ),
+            )
+            .await
+            .map_err(|_| "The download timed out. Check your internet connection and try again.".to_string())?
+            .map_err(|e| explain(&e))?
+        };
+        let downloaded = bytes.len() as u64;
 
         // The package is here and its signature checked (`download` verifies it): only now
-        // stop the VPN, the way Quit does (a standby included), and keep the core locked from
-        // here to the restart, so nothing connects in between.
+        // quit for the restart, and keep the core locked from here to the restart, so nothing
+        // connects in between. `prepare_restart` stops nothing while the kill switch is on.
         let mut c = tokio::time::timeout(CORE_WAIT, core.lock()).await.map_err(|_| BUSY)?;
         // `Stopping` only once the lock is held: from here on the VPN is touched (see the
         // error arm of `install_update`).
         ticket.set(Phase::Stopping);
         emit_progress(app, Phase::Stopping, downloaded, None);
         let was_on = c.is_connected() || c.is_standby();
-        tracing::info!("update {}: stopping the VPN", update.version);
-        c.quit().await;
+        tracing::info!("update {}: quitting for the restart", update.version);
+        let kept = c.prepare_restart().await;
         let _ = tokio::task::spawn_blocking(veil_sysproxy::tun_cleanup_own).await;
-        let after = |msg: String| if was_on { format!("{msg} The VPN was turned off; connect again.") } else { msg };
-        if tun_still_up().await {
-            return Err(after("The TUN helper still has a tunnel up, so the update was not installed. Quit Veil and try again.".into()));
+        // The helper still holding a tunnel is a problem only when nothing was kept for it to end.
+        if !kept && tun_still_up().await {
+            let msg = "The TUN helper still has a tunnel up, so the update was not installed. Quit Veil and try again.";
+            return Err(failed_after_quit(&mut c, was_on, kept, msg.into()).await);
         }
 
         ticket.set(Phase::Installing);
@@ -453,8 +486,8 @@ mod mac {
         let version = update.version.clone();
         match tokio::task::spawn_blocking(move || update.install(bytes)).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(after(explain(&e))),
-            Err(e) => return Err(after(format!("Update failed: {e}"))),
+            Ok(Err(e)) => return Err(failed_after_quit(&mut c, was_on, kept, explain(&e)).await),
+            Err(e) => return Err(failed_after_quit(&mut c, was_on, kept, format!("Update failed: {e}")).await),
         }
 
         tracing::info!("update {version} installed: restarting");
@@ -515,6 +548,24 @@ mod mac {
     async fn tun_still_up() -> bool {
         let query = tokio::task::spawn_blocking(veil_helper::status);
         matches!(tokio::time::timeout(Duration::from_secs(10), query).await, Ok(Ok(Ok(s))) if s.running)
+    }
+
+    /// The message for an update that failed after the app quit for the restart. When the block
+    /// was kept the app goes on running, so the tunnel is started again on standby first: Start
+    /// replaces the rules in one step, and nothing is stopped. The message says what is known.
+    async fn failed_after_quit(c: &mut Core, was_on: bool, kept: bool, msg: String) -> String {
+        if !was_on {
+            return msg;
+        }
+        if !kept {
+            return format!("{msg} The VPN was turned off; connect again.");
+        }
+        c.start_in_standby().await;
+        if c.is_standby() {
+            format!("{msg} The VPN is on standby, so the kill switch blocks traffic; connect again.")
+        } else {
+            format!("{msg} The VPN is off, and Veil could not confirm the kill switch block; connect again.")
+        }
     }
 
     /// Plain-English errors for the UI.

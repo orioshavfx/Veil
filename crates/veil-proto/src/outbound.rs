@@ -1,9 +1,10 @@
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 
 use async_trait::async_trait;
 use veil_config::{Protocol, Security, ServerConfig, Transport};
 
-use crate::dial::tcp_connect;
+use crate::dial::{tcp_connect, tcp_connect_addrs};
 use crate::hysteria::HysteriaClient;
 use crate::reality::{self, RealityParams};
 use crate::shadowsocks::SsClient;
@@ -51,13 +52,32 @@ pub struct ProxyOutbound {
     ss: Option<SsClient>,
     /// Hysteria runs over its own QUIC connection instead of the TCP stack.
     hysteria: Option<HysteriaClient>,
+    /// Addresses to dial instead of resolving the server's name (TCP protocols only).
+    fixed: Option<Vec<SocketAddr>>,
 }
 
 impl ProxyOutbound {
     pub fn new(server: ServerConfig) -> io::Result<Self> {
+        Self::build(server, None)
+    }
+
+    /// Like [`Self::new`], but dials the server at `ips` (on its port) instead of resolving its
+    /// name. The name still provides TLS SNI and the Host header.
+    pub fn with_endpoints(server: ServerConfig, ips: Vec<IpAddr>) -> io::Result<Self> {
+        if ips.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no server endpoints"));
+        }
+        Self::build(server, Some(ips))
+    }
+
+    fn build(server: ServerConfig, ips: Option<Vec<IpAddr>>) -> io::Result<Self> {
+        let fixed: Option<Vec<SocketAddr>> = ips.map(|ips| ips.into_iter().map(|ip| SocketAddr::new(ip, server.port)).collect());
         if let Protocol::Hysteria2 { .. } = server.protocol {
-            let hysteria = Some(HysteriaClient::new(&server)?);
-            return Ok(Self { server, tls: None, reality: None, ss: None, hysteria });
+            let mut hysteria = HysteriaClient::new(&server)?;
+            if let Some(addrs) = fixed {
+                hysteria = hysteria.with_fixed(addrs);
+            }
+            return Ok(Self { server, tls: None, reality: None, ss: None, hysteria: Some(hysteria), fixed: None });
         }
         let tls = match &server.security {
             Security::None => None,
@@ -109,7 +129,7 @@ impl ProxyOutbound {
             }
             _ => None,
         };
-        Ok(Self { server, tls, reality, ss, hysteria: None })
+        Ok(Self { server, tls, reality, ss, hysteria: None, fixed })
     }
 }
 
@@ -130,8 +150,10 @@ impl Outbound for ProxyOutbound {
             return h.connect_tcp(dst).await;
         }
         let s = &self.server;
-        let mut stream: BoxStream =
-            Box::new(tcp_connect(&Address::from_host(&s.address, s.port)).await?);
+        let mut stream: BoxStream = match &self.fixed {
+            Some(addrs) => Box::new(tcp_connect_addrs(addrs).await?),
+            None => Box::new(tcp_connect(&Address::from_host(&s.address, s.port)).await?),
+        };
         if let Some(tls) = &self.tls {
             stream = Box::new(tls.connect(stream).await?);
         }

@@ -1,5 +1,113 @@
 # Changelog
 
+## 2.0.1-beta.1
+
+A test build for macOS only.
+
+### Added
+
+- Kill switch on macOS: “Allow Tailscale” (off by default) lets Tailscale's own addresses through on its utun device. Tailscale's DNS stays blocked, so turn “Use Tailscale DNS settings” off.
+
+### Fixed
+
+- Tailscale's resolver is no longer used for direct lookups over Wi-Fi or Ethernet, where it cannot be reached.
+
+## 2.0.0
+
+The first stable release of the 2.0 line. macOS is the platform this release is for. The Linux and Windows builds are not part of this release.
+
+### Added
+
+- Kill switch on macOS: session, held and boot phases, with the server's addresses kept across a reboot.
+- Windows: TUN runs in the Veil helper service (one administrator prompt on the first connection).
+- Linux: kill switch in TUN mode (nftables), not yet tested on a live system.
+
+### Fixed
+
+- Windows: the portable zip contains `veil-helper.exe`.
+- Kill switch: the server's name is resolved again every 30 seconds while the block holds, and the latency is measured through the addresses the helper lets through.
+- Settings → Startup: "Hide the Dock icon" works.
+
+## 2.0.0-beta.2
+
+A prerelease. Fixes the Windows package of beta.1.
+
+### Fixed
+
+- Windows: the portable zip now contains `veil-helper.exe`. Without it TUN mode failed with "veil-helper not found next to Veil.exe".
+- Windows kit README: the TUN instructions match the helper-service flow (one UAC prompt on the first TUN connection; the app does not restart as administrator).
+
+## 2.0.0-beta.1
+
+A prerelease. macOS is the platform this release is for. The Linux and Windows builds are attached as they are: they were not tested live for this release.
+
+### Added
+
+- Windows: TUN runs in the Veil helper service. One administrator prompt installs the helper; the app itself does not need to run as administrator. No kill switch on Windows yet: the option is off there.
+- Linux: kill switch in TUN mode (nftables), with the same phases as macOS: session, held and boot. Not tested on a live system yet.
+
+### Changed
+
+- Release publishing: beta and rc tags are prereleases, like alpha tags. They never become "latest" and never move the Homebrew cask.
+
+## 2.0.0-alpha.5
+
+### Fixed
+
+- Kill switch on: the server's latency showed "no response" even with the internet working. The ping
+  could not resolve the server's name (only the helper may reach DNS while the block holds). Now the
+  connected server is measured through the addresses the helper lets through; other servers keep their
+  last value until the kill switch is off.
+
+## 2.0.0-alpha.4
+
+### Fixed
+
+- Settings → Startup: "Hide the Dock icon" was refused by the app ("not allowed by ACL"). It works now.
+- Kill switch (macOS): after a start from boot, or after the server name failed to resolve, Veil now
+  resolves the name again every 30 seconds and switches to the fresh address as soon as it answers.
+  Before, a stale saved address could keep the block on everything until the block was turned off.
+
+## 2.0.0-alpha.3
+
+### Fixed
+
+- Kill switch (macOS, TUN): when the server stopped answering, reconnecting was blocked until the
+  kill switch was turned off. The helper now gives the engine the server's whole address list, not
+  only the first address, and reconnects through "Reconnect" without lifting the block.
+- Veil detects a server that does not answer ("server not responding") and offers "Reconnect" in
+  the window and the tray. It reconnects by itself at most once per episode, 60 s apart.
+- If the server can only be reached at its last known address, Veil says so instead of doing it silently.
+
+### Added
+
+- Settings → Startup: "Hide the Dock icon" (macOS). Off by default. Veil stays in the menu bar.
+
+## Unreleased
+
+### Added
+
+- Kill switch (macOS, TUN): "Keep block on quit" keeps the block after Quit (held state). Off by default.
+- Kill switch: "Block after reboot" blocks the internet from boot until Veil starts, using a cache
+  of server IPs. It forces "Launch Veil when I log in" on. Off by default.
+- Settings: "Direct updates" lets the TUN helper download app updates directly from github.com,
+  release-assets.githubusercontent.com and objects.githubusercontent.com. The app still verifies
+  the signature. Off by default.
+- Kill switch: the local network and AirDrop (`awdl0`) pass in every state.
+
+### Changed
+
+- Kill switch: the block has session, held and boot states. Client exit and engine death leave it
+  held, and Stop is sent only explicitly.
+- The helper's direct traffic is the only direct traffic while a tunnel runs.
+
+### Fixed (kill switch, phase 1)
+
+- The kill switch is enforced with pf on macOS.
+- The helper resolves the servers itself, and the pf rules are safer.
+- Rules are no longer lifted when standby is lost or a resume fails.
+- The app never drops the block silently and never sends Stop before Start.
+
 ## 1.1.1
 
 ### Fixed
