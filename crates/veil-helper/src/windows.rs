@@ -120,7 +120,9 @@ pub fn state_dir() -> PathBuf {
 }
 
 fn program_files_dir() -> PathBuf {
-    std::env::var_os("ProgramFiles")
+    // ProgramW6432 names the 64-bit folder also when a 32-bit program (Veil's installer) started this one.
+    std::env::var_os("ProgramW6432")
+        .or_else(|| std::env::var_os("ProgramFiles"))
         .map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from)
 }
 

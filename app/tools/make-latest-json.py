@@ -4,9 +4,14 @@
     python3 app/tools/make-latest-json.py --version 1.0.0-beta.2 \
         --sig dist/Veil.app.tar.gz.sig [--notes-file notes.md | --notes "text"] [--out dist/latest.json]
 
-Only the darwin-aarch64 platform (Apple Silicon); the Windows build does not update itself.
-The signature must be the .sig that `cargo tauri signer sign --app-version <version>` wrote for
-Veil.app.tar.gz: the app requires the signed version to match the announced one.
+That writes the darwin-aarch64 platform (Apple Silicon). The packages of the other systems are added to the
+file of the same release later:
+
+    python3 app/tools/make-latest-json.py --version 1.0.0-beta.2 --base dist/latest.json \
+        --package windows-x86_64-nsis=dist/Veil-windows-x64-setup.exe.sig [--package ...] --out dist/latest.json
+
+A signature must be the .sig that `cargo tauri signer sign --app-version <version>` wrote for the
+package (the .sig's name without ".sig"): the app requires the signed version to match the announced one.
 `--self-test` checks this script on sample data in a temporary folder.
 """
 
@@ -23,6 +28,8 @@ import tempfile
 REPO = "orioshavfx/Veil"
 ASSET = "Veil.app.tar.gz"
 PLATFORM = "darwin-aarch64"
+# What the updater of an installed Veil looks for, by the package it was installed from.
+OTHER_PLATFORMS = ("windows-x86_64-nsis", "linux-x86_64-deb", "linux-x86_64-appimage")
 # semver 2.0 (no leading "v"); build metadata is not allowed in a release version here.
 SEMVER = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
@@ -43,7 +50,7 @@ def normalize_version(raw):
     return v
 
 
-def check_signature(sig, version):
+def check_signature(sig, version, asset=ASSET):
     """`sig` is the .sig file content: base64 of a minisign signature box."""
     sig = sig.strip()
     if not sig:
@@ -56,8 +63,8 @@ def check_signature(sig, version):
     if len(lines) < 4 or not lines[0].startswith("untrusted comment:") or not lines[2].startswith("trusted comment:"):
         raise InputError("the signature is not a minisign signature box")
     fields = dict(f.split(":", 1) for f in lines[2][len("trusted comment:"):].strip().split("\t") if ":" in f)
-    if fields.get("file") not in (None, ASSET):
-        raise InputError(f"the signature is for {fields['file']!r}, not {ASSET}")
+    if fields.get("file") not in (None, asset):
+        raise InputError(f"the signature is for {fields['file']!r}, not {asset}")
     signed = fields.get("version")
     if signed is None:
         raise InputError("the signature carries no version: sign with `cargo tauri signer sign --app-version <version>`")
@@ -84,6 +91,33 @@ def build(version, sig, notes, pub_date=None):
     }
 
 
+def add_packages(doc, version, packages):
+    """Adds `packages` ((platform, asset, signature)) to the manifest of the same version."""
+    version = normalize_version(version)
+    if doc.get("version") != version or not isinstance(doc.get("platforms"), dict):
+        raise InputError(f"the base file is for version {doc.get('version')}, not {version}")
+    platforms = dict(doc["platforms"])
+    for platform, asset, sig in packages:
+        if platform not in OTHER_PLATFORMS:
+            raise InputError(f"unknown platform {platform!r} (one of {', '.join(OTHER_PLATFORMS)})")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", asset):
+            raise InputError(f"unexpected package name {asset!r}")
+        platforms[platform] = {
+            "signature": check_signature(sig, version, asset),
+            "url": f"https://github.com/{REPO}/releases/download/v{version}/{asset}",
+        }
+    return {**doc, "platforms": platforms}
+
+
+def read_package(arg):
+    """`PLATFORM=PATH.sig` as (platform, asset name, signature)."""
+    platform, _, path = arg.partition("=")
+    if not path.endswith(".sig"):
+        raise InputError(f"--package takes PLATFORM=PATH.sig, not {arg!r}")
+    with open(path, encoding="utf-8") as f:
+        return platform, os.path.basename(path)[: -len(".sig")], f.read()
+
+
 def main(argv):
     p = argparse.ArgumentParser(description="Write latest.json for Veil's in-app updater.")
     p.add_argument("--version")
@@ -91,29 +125,36 @@ def main(argv):
     g = p.add_mutually_exclusive_group()
     g.add_argument("--notes", default="")
     g.add_argument("--notes-file")
+    p.add_argument("--base", help="latest.json of the same version, to add packages to")
+    p.add_argument("--package", action="append", default=[], metavar="PLATFORM=PATH.sig")
     p.add_argument("--out", default="dist/latest.json")
     p.add_argument("--self-test", action="store_true")
     a = p.parse_args(argv)
     if a.self_test:
         return self_test()
-    if not a.version or not a.sig:
-        p.error("--version and --sig are required")
+    if not a.version or bool(a.sig) == bool(a.base) or bool(a.base) != bool(a.package):
+        p.error("--version and either --sig, or --base with --package, are required")
     try:
-        with open(a.sig, encoding="utf-8") as f:
-            sig = f.read()
-        notes = a.notes
-        if a.notes_file:
-            with open(a.notes_file, encoding="utf-8") as f:
-                notes = f.read()
-        doc = build(a.version, sig, notes)
-    except (InputError, OSError) as e:
+        if a.base:
+            with open(a.base, encoding="utf-8") as f:
+                base = json.load(f)
+            doc = add_packages(base, a.version, [read_package(x) for x in a.package])
+        else:
+            with open(a.sig, encoding="utf-8") as f:
+                sig = f.read()
+            notes = a.notes
+            if a.notes_file:
+                with open(a.notes_file, encoding="utf-8") as f:
+                    notes = f.read()
+            doc = build(a.version, sig, notes)
+    except (InputError, OSError, ValueError) as e:
         print(f"make-latest-json: {e}", file=sys.stderr)
         return 1
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=2)
         f.write("\n")
-    print(f"{a.out}: version {doc['version']}, {PLATFORM}")
+    print(f"{a.out}: version {doc['version']}, {', '.join(doc['platforms'])}")
     return 0
 
 
@@ -171,6 +212,23 @@ def self_test():
         datetime.datetime.fromisoformat(back["pub_date"].replace("Z", "+00:00"))
         assert main(["--version", "1.2.4", "--sig", sig, "--out", out]) == 1
         assert main(["--version", "1.2.3", "--sig", os.path.join(tmp, "missing.sig"), "--out", out]) == 1
+        # The other systems' packages join the same file; what is there stays.
+        setup = "Veil-windows-x64-setup.exe"
+        setup_sig = os.path.join(tmp, setup + ".sig")
+        with open(setup_sig, "w") as f:
+            f.write(_sample_sig("1.2.3", file=setup))
+        add = ["--version", "1.2.3", "--base", out, "--package", f"windows-x86_64-nsis={setup_sig}", "--out", out]
+        assert main(add) == 0
+        with open(out) as f:
+            both = json.load(f)
+        assert both["platforms"][PLATFORM] == back["platforms"][PLATFORM]
+        assert both["platforms"]["windows-x86_64-nsis"]["url"].endswith(f"/v1.2.3/{setup}")
+        assert {k: v for k, v in both.items() if k != "platforms"} == {k: v for k, v in back.items() if k != "platforms"}
+        assert main([x.replace("1.2.3", "1.2.4") for x in add[:2]] + add[2:]) == 1, "another version"
+        assert main([x.replace("windows-x86_64-nsis", "windows-arm") for x in add]) == 1, "unknown platform"
+        with open(setup_sig, "w") as f:
+            f.write(_sample_sig("1.2.3", file="Other.exe"))
+        assert main(add) == 1, "a signature of another file"
     print("make-latest-json: self-test passed")
     return 0
 

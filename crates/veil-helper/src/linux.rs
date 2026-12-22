@@ -302,6 +302,17 @@ WantedBy=sysinit.target\n";
         assert!(s[..rm_units].matches("|| exit 1").count() >= 4, "{s}");
     }
 
+    /// The .deb's own removal script does what `uninstall` does, and nothing on an upgrade.
+    #[test]
+    fn removing_the_package_removes_the_helper() {
+        let prerm = include_str!("../../../app/src-tauri/linux/prerm.sh");
+        let (head, body) = prerm.split_once("# The helper's own uninstall script:\n").expect("the marker");
+        assert!(head.starts_with("#!/bin/sh\n") && head.contains("\n[ \"$1\" = remove ] || exit 0\n"));
+        // Without a helper there is nothing to remove, and no reason to need nft.
+        assert!(head.contains(&format!("[ -e {UNIT_PATH} ] || [ -e {BOOT_UNIT_PATH} ] || exit 0\n")));
+        assert_eq!(body, format!("{}\n", uninstall_script()));
+    }
+
     /// The script with a stand-in for dpkg: root installs exactly the bytes that were checked.
     #[test]
     fn a_package_is_installed_only_with_its_own_hash() {

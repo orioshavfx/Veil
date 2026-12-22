@@ -497,9 +497,14 @@ impl Tun {
         // A fixed name, so the kill switch's nftables rules can name the device (see `killswitch::nft`).
         #[cfg(target_os = "linux")]
         let builder = builder.name(LINUX_TUN_NAME);
+        let builder = builder.ipv4(TUN_ADDR, TUN_PREFIX, None);
+        #[cfg(target_os = "linux")]
+        let v6 = new_devices_have_ipv6(std::path::Path::new("/proc/sys/net/ipv6"));
+        #[cfg(not(target_os = "linux"))]
+        let v6 = true;
+        // Without IPv6 in the system there is nothing to capture, and the address would fail the whole start.
+        let builder = if v6 { builder.ipv6(TUN_ADDR6, 64) } else { builder };
         let dev = builder
-            .ipv4(TUN_ADDR, TUN_PREFIX, None)
-            .ipv6(TUN_ADDR6, 64)
             .mtu(opts.mtu)
             .build_async()
             .context("cannot create TUN device (on Windows: run as administrator, wintun.dll next to the exe)")?;
@@ -861,6 +866,13 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.context("blocking task failed")
 }
 
+/// Linux: whether a new network device can take an IPv6 address. Not when IPv6 is off in the kernel
+/// (`ipv6.disable=1`: no `sysctls` folder) or turned off for new devices (`disable_ipv6`).
+#[cfg(target_os = "linux")]
+fn new_devices_have_ipv6(sysctls: &std::path::Path) -> bool {
+    std::fs::read_to_string(sysctls.join("conf/default/disable_ipv6")).is_ok_and(|v| v.trim() == "0")
+}
+
 async fn undo_routes(name: String, phys: String, scoped_default: bool) {
     let _ = blocking(move || {
         veil_sysproxy::remove_tun_routes(&name);
@@ -1099,6 +1111,19 @@ mod tests {
         // Without a list, the single-host behaviour: what the name resolved to.
         assert_eq!(host_route_ips(&[], vec![b, a, b]), vec![b, a]);
         assert!(host_route_ips(&[], Vec::new()).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ipv6_is_left_out_where_the_system_has_none() {
+        let dir = std::env::temp_dir().join(format!("veil-v6-{}", std::process::id()));
+        assert!(!new_devices_have_ipv6(&dir), "IPv6 off in the kernel");
+        std::fs::create_dir_all(dir.join("conf/default")).unwrap();
+        for (value, on) in [("0\n", true), ("1\n", false)] {
+            std::fs::write(dir.join("conf/default/disable_ipv6"), value).unwrap();
+            assert_eq!(new_devices_have_ipv6(&dir), on);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
