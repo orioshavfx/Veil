@@ -119,12 +119,13 @@ need_cmd sha256sum || err "sha256sum is required to check the download"
 }
 
 if [ "$METHOD" = "deb" ]; then
+    # To dpkg 2.1.0-beta.1 is newer than 2.1.0, so going from a pre-release to its release is a "downgrade".
     if [ "$(id -u)" -eq 0 ]; then
         apt-get update
-        apt-get install -y "$TMPDIR/$ASSET_NAME"
+        apt-get install -y --allow-downgrades "$TMPDIR/$ASSET_NAME"
     elif need_cmd sudo; then
         sudo apt-get update
-        sudo apt-get install -y "$TMPDIR/$ASSET_NAME"
+        sudo apt-get install -y --allow-downgrades "$TMPDIR/$ASSET_NAME"
     else
         err "root privileges are required to install .deb (install sudo, run as root, or use VEIL_METHOD=appimage)"
     fi
