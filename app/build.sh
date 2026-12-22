@@ -10,26 +10,34 @@
 # VEIL_SIGN=0: never sign here, even with a key in the environment. The release workflow
 #   builds that way and signs in a separate step, so the key never reaches the build.
 # Arguments go to `cargo tauri build`; the build is always `--locked` (Cargo.lock as committed).
+# VEIL_TARGET=<triple>: build for that Mac instead of this one (the release builds Apple silicon
+# on an Intel runner).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-TRIPLE=$(rustc -vV | awk '/^host:/{print $2}')
+TRIPLE=${VEIL_TARGET:-$(rustc -vV | awk '/^host:/{print $2}')}
+OUT=target/$TRIPLE/release
 VERSION=$(python3 -c 'import json; print(json.load(open("app/src-tauri/tauri.conf.json"))["version"])')
-cargo build --release -p veil-helper --locked
+cargo build --release -p veil-helper --locked --target "$TRIPLE"
 mkdir -p app/src-tauri/binaries
-cp target/release/veil-helper "app/src-tauri/binaries/veil-helper-$TRIPLE"
+cp "$OUT/veil-helper" "app/src-tauri/binaries/veil-helper-$TRIPLE"
 # What follows `--` goes to `cargo build`: add --locked there (after the caller's own `--`, if any).
 has_runner_args=0
 for a in "$@"; do [ "$a" = "--" ] && has_runner_args=1; done
 if [ "$has_runner_args" = 1 ]; then
-  (cd app/src-tauri && cargo tauri build "$@" --locked)
+  (cd app/src-tauri && cargo tauri build --target "$TRIPLE" "$@" --locked)
 else
-  (cd app/src-tauri && cargo tauri build "$@" -- --locked)
+  (cd app/src-tauri && cargo tauri build --target "$TRIPLE" "$@" -- --locked)
 fi
 
 # Only the macOS outputs: dist/windows is built by build-windows.sh.
 rm -rf dist/Veil.app dist/Veil.zip dist/Veil.app.tar.gz dist/Veil.app.tar.gz.sig && mkdir -p dist
 # ditto keeps the bundle's extended attributes and signature intact.
-ditto target/release/bundle/macos/Veil.app dist/Veil.app
+ditto "$OUT/bundle/macos/Veil.app" dist/Veil.app
+# Every program inside must be for the Mac asked for, not for the one that built it.
+case "$TRIPLE" in aarch64-*) ARCH=arm64 ;; *) ARCH=x86_64 ;; esac
+for exe in dist/Veil.app/Contents/MacOS/*; do
+  [ "$(lipo -archs "$exe")" = "$ARCH" ] || { echo "$exe is $(lipo -archs "$exe"), expected $ARCH" >&2; exit 1; }
+done
 codesign --verify --deep --strict dist/Veil.app
 ditto -c -k --keepParent dist/Veil.app dist/Veil.zip
 
