@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased
+
+Linux and Windows catch up with the macOS release. Neither was tested on a user's machine yet: this goes out as
+a prerelease first.
+
+### Added
+
+- Windows: the kill switch, with the same states as on macOS (session, held, boot), "Keep the block when Veil
+  quits" and "Block after reboot". It uses the Windows Filtering Platform. "Block after reboot" holds from the
+  start of Windows, before any program runs.
+- Windows: an installer (`Veil-windows-x64-setup.exe`). TUN mode needs it: the helper service refuses to be
+  installed from a folder that ordinary programs can write to, which the portable zip always is.
+- Windows and Linux: in-app updates, signed and checked as on macOS, for the Windows installer, the `.deb` and
+  the AppImage. The portable zip still points to the releases page.
+- Windows and Linux: "Download updates directly from GitHub".
+- Windows: `veil-rescue.ps1` and `veil-helper.exe --rescue` lift the kill switch whatever state it is in.
+- Linux: starting Veil again shows the window of the running one instead of a second tray icon.
+
+### Changed
+
+- Windows: in TUN mode names are asked through the tunnel only. Windows also asked the resolver of the physical
+  adapter before, so the router saw every name and domain rules could miss.
+- Windows: removing Veil lifts the kill switch and removes the helper service. Linux: so does removing the `.deb`.
+- The one-line installers for Windows and Linux stop when a download cannot be checked. The one for Windows runs
+  the installer; `$env:VEIL_PORTABLE = "1"` gets the portable copy.
+- A build with another `wintun.dll` than the known one fails.
+
+### Fixed
+
+- Windows: reconnecting to a server that stopped answering asked the tunnel's own resolver for its address.
+- Windows: with several network adapters, the one that Windows itself uses is chosen.
+- Linux: TUN mode did not start on systems with IPv6 turned off.
+- Linux: "Launch Veil when I log in" pointed at the AppImage's temporary mount, which is gone after a restart.
+- Linux: logging out or `kill` left the system proxy pointing at a closed port. Veil now quits the normal way.
+
 ## 2.0.0
 
 The first stable release of the 2.0 line. macOS is the platform this release is for. The Linux and Windows builds are not part of this release.

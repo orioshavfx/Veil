@@ -16,6 +16,10 @@ $ApiUrl = if ($env:VEIL_VERSION) {
 }
 $Portable = [bool]$env:VEIL_PORTABLE
 
+if (Get-Process -Name "Veil", "veil-app" -ErrorAction SilentlyContinue) {
+    throw "Veil is running. Quit it (tray icon, Quit Veil) and run this script again."
+}
+
 Write-Host "Checking the Veil release..."
 $Headers = @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "Veil-Installer" }
 $Release = Invoke-RestMethod -Uri $ApiUrl -Headers $Headers
@@ -58,17 +62,15 @@ try {
     $OldDir = Join-Path $env:LOCALAPPDATA "Veil"
     $OldCopy = Join-Path $OldDir "Veil-windows"
     $Shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Veil.lnk"
-    $Running = @(Get-Process -Name "Veil", "veil-app" -ErrorAction SilentlyContinue)
-    if ($Running.Count -gt 0) {
-        throw "Veil is running. Quit it (tray icon, Quit Veil) and run this script again."
-    }
     if (Test-Path -LiteralPath $OldCopy) {
         Remove-Item -Recurse -Force -LiteralPath $OldCopy
     }
 
     if (-not $Portable) {
         Write-Host "Starting the installer (Windows asks for administrator permission)..."
-        $p = Start-Process -FilePath $DownloadPath -Wait -PassThru
+        # Over an installed Veil this is an update: the settings, the helper and a kill switch block stay.
+        $InstallerArgs = if (Test-Path -LiteralPath (Join-Path $env:ProgramFiles "Veil\uninstall.exe")) { "/P /UPDATE" } else { "/P" }
+        $p = Start-Process -FilePath $DownloadPath -ArgumentList $InstallerArgs -Wait -PassThru
         if ($p.ExitCode -ne 0) { throw "The installer ended with code $($p.ExitCode); Veil may not be installed." }
         # The installer has made its own Start menu entry.
         if (Test-Path -LiteralPath $Shortcut) { Remove-Item -Force -LiteralPath $Shortcut }

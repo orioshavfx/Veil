@@ -1282,6 +1282,22 @@ mod tests {
         assert!(render_persistent(&many).len() < MAX_FILTERS);
     }
 
+    /// The rescue script deletes by key, without this code: its keys must be these.
+    #[test]
+    fn the_rescue_script_knows_every_key() {
+        let script = include_str!("../../../../app/windows-kit/veil-rescue.ps1");
+        let guid = |v: u128| {
+            let h = format!("{v:032x}");
+            format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+        };
+        assert!(script.contains(&format!("'{}'", guid(PROVIDER_KEY))));
+        assert!(script.contains(&format!("'{}'", guid(SUBLAYER_KEY))));
+        assert_eq!(FILTER_KEY_BASE & 0xffff_ffff_ffff, 0, "the script fills in the last twelve digits");
+        assert!(script.contains(&format!("'{}{{0:x12}}'", &guid(FILTER_KEY_BASE)[..24])));
+        assert!(script.contains(&format!("$filterSets = {FILTER_SETS}\n")));
+        assert!(script.contains(&format!("$maxFilters = {MAX_FILTERS}\n")));
+    }
+
     #[test]
     fn the_engine_descriptor_names_the_service_only() {
         assert_eq!(engine_sddl(), format!("O:SYG:SYD:(A;;CC;;;{SERVICE_SID})"));

@@ -23,6 +23,7 @@ import time
 NAME = "vpn.example"
 SERVER, SERVER2 = "203.0.113.10", "203.0.113.11"
 SITE = "198.51.100.20"
+DIRECT = "198.51.100.30"  # has a "direct" rule
 DNS, GITHUB = "1.1.1.1", "140.82.112.3"
 ROUTER, CLIENT = "192.168.77.1", "192.168.77.2"
 GUEST = "10.99.0.2"
@@ -80,7 +81,7 @@ def world():
                 body = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 5, 4) + socket.inet_aton(known)
             s.sendto(q[:2] + struct.pack("!HHHHH", 0x8180, 1, int(qtype == 1), 0, 0) + question + body, peer)
 
-    for ip in (ROUTER, SERVER, SERVER2, SITE, GITHUB):
+    for ip in (ROUTER, SERVER, SERVER2, SITE, DIRECT, GITHUB):
         for port in (80, 443):
             threading.Thread(target=tcp, args=(ip, port), daemon=True).start()
     for ip in (DNS, "77.88.8.8", "8.8.8.8", ROUTER):
@@ -123,6 +124,12 @@ def tcp(ip, uid=65534, device="eth0", port=443):
 
 def dns(ip, uid=65534, device="eth0"):
     return probe("dns", ip, 53, uid, device)
+
+
+def name_address():
+    """What the system's resolver answers, or None."""
+    code = "import socket; print(socket.gethostbyname('site.test'))"
+    return subprocess.run(["python3", "-c", code], capture_output=True, text=True).stdout.strip() or None
 
 
 def guest(ip):
@@ -186,7 +193,7 @@ def start(killswitch=True):
     req = {
         "cmd": "start",
         "server": server(),
-        "routing": {"rules": [{"action": "direct", "ip": ["geoip:private"]}], "final": "proxy"},
+        "routing": {"rules": [{"action": "direct", "ip": ["geoip:private", DIRECT]}], "final": "proxy"},
         "geo_dir": geo,
         "mixed_port": 23080,
         "routes": "all",
@@ -254,6 +261,8 @@ def test():
     before = (sh("ip route"), open("/etc/resolv.conf").read())
     app = start(killswitch=False)
     check("no rules are loaded", table() == "" and status()["block"] == "off")
+    check("the tunnel carries a site with a 'direct' rule", tcp(DIRECT, device=None))
+    check("names get the tunnel's own addresses", str(name_address()).startswith("198.18."), str(name_address()))
     ask({"cmd": "stop"})
     check("stop puts routes and DNS back", (sh("ip route"), open("/etc/resolv.conf").read()) == before)
     end(app)
@@ -264,6 +273,8 @@ def test():
     check("the helper reports a session", s["block"] == "session" and s["running"] and s["standby"], str(s))
     check("the server's name was resolved by the helper", s["endpoints"] == [f"{SERVER}:443"], str(s["endpoints"]))
     expect_blocked("session")
+    check("session: a site with a 'direct' rule opens through the tunnel, not past it",
+          tcp(DIRECT, device=None) and not tcp(DIRECT))
     check("session: root's own traffic goes direct (documented)", tcp(SITE, uid=0))
     sh("nft delete table inet veil")
     wait("the watchdog restores deleted rules", lambda: "veil:session" in table() and not tcp(SITE), 8)
@@ -375,7 +386,7 @@ def main():
     sh("ip link set lo up; sysctl -qw net.ipv4.ip_forward=1")
     world_ns = child_ns("sh", "-c", "echo; exec sleep 3600")
     link("eth0", "wan", world_ns, f"{CLIENT}/24", f"{ROUTER}/24")
-    for ip in (SERVER, SERVER2, SITE, DNS, GITHUB, "77.88.8.8", "8.8.8.8"):
+    for ip in (SERVER, SERVER2, SITE, DIRECT, DNS, GITHUB, "77.88.8.8", "8.8.8.8"):
         sh(f"nsenter -t {world_ns} -n ip addr add {ip}/32 dev lo")
     sh(f"nsenter -t {world_ns} -n ip route add 10.99.0.0/24 via {CLIENT}")
     sh(f"ip route add default via {ROUTER}")

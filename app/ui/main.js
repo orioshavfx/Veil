@@ -600,8 +600,8 @@ async function tick() {
 }
 
 // ---- settings: updates ------------------------------------------------------
-// macOS only; the backend decides (`availability`): `ready`, `not_configured` (built without
-// an update key) or `unsupported` (Windows: download new versions from the releases page).
+// The backend decides (`availability`): `ready`, `not_configured` (built without an update key) or
+// `unsupported` (the Windows zip, a build from source: download new versions from the releases page).
 
 let updates = null; // UpdateStatus from the backend
 let installing = false;
@@ -630,7 +630,7 @@ function renderUpdates() {
   if (state) $('updates-direct').checked = Boolean(state.updates_direct);
   $('update-pill').hidden = !(ready && u.available);
   let text = '';
-  if (u.availability === 'unsupported') text = `Veil does not update itself on this system. Download new versions from ${u.releases_page}`;
+  if (u.availability === 'unsupported') text = `This copy of Veil does not update itself. Download new versions from ${u.releases_page}`;
   else if (u.availability === 'not_configured') text = 'Updates are not configured in this build.';
   else if (u.error) text = u.error;
   else if (u.available) text = `Version ${u.available.version} is available${u.available.date ? ` (${u.available.date})` : ''}.`;

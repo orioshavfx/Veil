@@ -1,10 +1,13 @@
-# Veil rescue: puts the network back after a TUN session that did not clean up
-# (sites do not open, DNS does not work, even with Veil closed).
+# Veil rescue: opens the network when Veil left it closed (sites do not open, DNS does not work, even
+# with Veil closed): a kill switch block that nothing lifts, or a TUN session that did not clean up.
 #
 # Run it from this folder:
 #     powershell -ExecutionPolicy Bypass -File .\veil-rescue.ps1
 # It asks for administrator rights by itself. It is safe to run any number of times and
 # touches only what Veil created:
+#   - the kill switch: stops the service 'dev.veil.helper', deletes the saved "block after reboot"
+#     (%ProgramData%\Veil\helper\killswitch.json) and Veil's own filters in the Windows Filtering
+#     Platform. If Veil starts again with its kill switch on, it blocks again: turn it off in Settings;
 #   - DNS policy (NRPT) rules whose comment is 'Veil' (through the DnsClient cmdlets, and
 #     straight in the registry when those are missing or leave a rule behind);
 #   - the routes 0.0.0.0/1, 128.0.0.0/1, ::/1, 8000::/1 and the DNS servers, only on the
@@ -124,6 +127,67 @@ Show-State 'BEFORE'
 Log ''
 Log '===== CLEANUP ====='
 $problems = 0
+
+# 0. The kill switch. First the service, which would put the filters back, and the cache it blocks from
+#    after a restart; then the filters, by the keys Veil gives them (crates/veil-helper/src/killswitch/wfp.rs).
+$service = Get-Service -Name 'dev.veil.helper' -ErrorAction SilentlyContinue
+if ($service -and $service.Status -ne 'Stopped') {
+    try {
+        Stop-Service -Name 'dev.veil.helper' -Force -ErrorAction Stop
+        Log 'Kill switch: the helper service is stopped.'
+    } catch {
+        $problems++; Log ('Kill switch: the helper service does NOT stop: ' + $_.Exception.Message)
+    }
+}
+$cache = Join-Path $env:ProgramData 'Veil\helper\killswitch.json'
+if (Test-Path -LiteralPath $cache) {
+    Remove-Item -LiteralPath $cache -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $cache) { $problems++; Log ('Kill switch: could NOT delete ' + $cache) }
+    else { Log 'Kill switch: "block after reboot" is off.' }
+}
+$filterKeyFormat = '5e1f0000-7665-696c-a000-{0:x12}'
+$filterSets = 5
+$maxFilters = 512
+$sublayerKey = '903e235a-09b5-44ba-8360-e6e6cd3bbc3d'
+$providerKey = 'ab39f93a-c254-4bed-9e68-bf111eb2039b'
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class VeilWfp {
+    [DllImport("fwpuclnt.dll")]
+    public static extern uint FwpmEngineOpen0(IntPtr server, uint authn, IntPtr identity, IntPtr session, out IntPtr engine);
+    [DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineClose0(IntPtr engine);
+    [DllImport("fwpuclnt.dll")] public static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
+    [DllImport("fwpuclnt.dll")] public static extern uint FwpmSubLayerDeleteByKey0(IntPtr engine, ref Guid key);
+    [DllImport("fwpuclnt.dll")] public static extern uint FwpmProviderDeleteByKey0(IntPtr engine, ref Guid key);
+}
+'@
+    $engine = [IntPtr]::Zero
+    $rc = [VeilWfp]::FwpmEngineOpen0([IntPtr]::Zero, 10, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$engine)
+    if ($rc -ne 0) { throw ('the Windows Filtering Platform does not answer (0x{0:x8})' -f $rc) }
+    $notFound = 2150760451, 2150760453, 2150760455  # no such filter, provider, sublayer
+    $deleted = 0
+    $failed = 0
+    for ($set = 1; $set -le $filterSets; $set++) {
+        for ($i = 0; $i -lt $maxFilters; $i++) {
+            $key = [Guid]($filterKeyFormat -f ($set * 65536 + $i))
+            $rc = [VeilWfp]::FwpmFilterDeleteByKey0($engine, [ref]$key)
+            if ($rc -eq 0) { $deleted++ } elseif ($notFound -notcontains $rc) { $failed++ }
+        }
+    }
+    $key = [Guid]$sublayerKey
+    $rc = [VeilWfp]::FwpmSubLayerDeleteByKey0($engine, [ref]$key)
+    if ($rc -ne 0 -and $notFound -notcontains $rc) { $failed++; Log ('Kill switch: sublayer: 0x{0:x8}' -f $rc) }
+    $key = [Guid]$providerKey
+    $rc = [VeilWfp]::FwpmProviderDeleteByKey0($engine, [ref]$key)
+    if ($rc -ne 0 -and $notFound -notcontains $rc) { $failed++; Log ('Kill switch: provider: 0x{0:x8}' -f $rc) }
+    [void][VeilWfp]::FwpmEngineClose0($engine)
+    if ($failed -gt 0) { $problems++; Log ('Kill switch: ' + $failed + ' object(s) could NOT be deleted.') }
+    Log ('Kill switch: ' + $deleted + ' filter(s) removed.')
+} catch {
+    $problems++; Log ('Kill switch: could NOT remove the filters: ' + $_.Exception.Message)
+}
 
 # 1. The DNS policy rule: the one thing that survives the adapter, the process and a reboot.
 if (-not $haveNrptCmdlets) { Log 'NRPT: the DnsClient cmdlets are not available, using the registry.' }

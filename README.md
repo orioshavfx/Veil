@@ -14,6 +14,9 @@ Windows
 irm https://raw.githubusercontent.com/orioshavfx/Veil/main/install.ps1 | iex
 ```
 
+The Linux and Windows lines install the latest release that has packages for them. For a pre-release, name it
+first: `export VEIL_VERSION=v…` or `$env:VEIL_VERSION = "v…"`.
+
 
 The full name `orioshavfx/veil/veil` installs this one cask from the third-party tap without
 trusting the whole tap. To trust everything in the tap instead (so that `brew install --cask veil`
@@ -39,18 +42,20 @@ own servers (share links or subscription URLs) and set up routing rules yourself
   names the folder. `geoip:private` (local and private ranges) is built in and needs no file.
   If you updated from an older version, the `geoip.dat` / `geosite.dat` it put into the data
   folder may still be there: Veil uses any files with these names in that folder.
-- **Proxy** mode: sets the macOS system proxy. No administrator password needed.
+- **Proxy** mode: sets the system proxy (macOS, Windows, GNOME, KDE). No administrator password needed.
 - **TUN** mode: routes all traffic of the system, including apps that ignore the proxy.
-  Installs a small root helper (`dev.veil.helper`) and asks for an administrator password once.
+  Installs a small privileged helper (`dev.veil.helper`: a launchd daemon, a systemd service or a Windows
+  service) and asks for an administrator password once.
   Follows network changes (Wi-Fi switch, new gateway or DNS).
-- Menu bar panel: connect/disconnect, current server and its ping, pinned servers.
-- Optional kill switch for rules (TUN mode, macOS; off by default, Settings → "Block sites that
+- Menu bar panel (macOS): connect/disconnect, current server and its ping, pinned servers. Windows and Linux
+  have a tray menu.
+- Optional kill switch for rules (TUN mode; off by default, Settings → "Block sites that
   use VPN while it is off"): while Veil is open and disconnected, connections that the rules send
   through the VPN are blocked instead of going out directly. The block has three states: session
   (tunnel running), held (after Quit or tunnel loss, no tunnel; hostnames still resolve through the
   helper's own DNS) and boot (below). While the tunnel runs, only the helper's own traffic goes
   direct; other traffic uses the tunnel. Local network (10/8, 172.16/12, 192.168/16, 169.254/16,
-  link-local and multicast, and AirDrop via `awdl0`) works in every state. Limits: TUN mode only; a
+  link-local and multicast, and on macOS AirDrop via `awdl0`) works in every state. Limits: TUN mode only; a
   connection to a bare IP address (no domain name, e.g. hard-coded in an app) is not matched
   against domain rules, only against IP rules and the routing mode.
 - Settings for the kill switch and updates (all off by default):
@@ -59,8 +64,9 @@ own servers (share links or subscription URLs) and set up routing rules yourself
     server IPs. It forces **Launch Veil when I log in** on, and that cannot be turned off while
     this is on. If Veil is not installed or the app was removed, the block is cancelled. If the
     cache is missing or unreadable, the whole network (except local network and DHCP) is blocked
-    until Veil starts, and Veil itself is blocked too. Rescue: `sudo pfctl -a dev.veil -F all`.
-  - **Direct updates:** app updates are downloaded by the TUN helper, as root, directly from
+    until Veil starts, and Veil itself is blocked too. See
+    [If the network stops working](#if-the-network-stops-working).
+  - **Direct updates:** app updates are downloaded by the TUN helper, with its rights, directly from
     github.com, release-assets.githubusercontent.com and objects.githubusercontent.com only. The
     app still checks the signature.
 
@@ -94,20 +100,22 @@ install, not for in-app updates.
   app updates itself); `brew upgrade --greedy` or `brew reinstall --cask veil` upgrades it anyway.
 - **By hand:** download the new `Veil.zip` and replace `Veil.app`.
 
-In-app updates are macOS only. The Windows build is a portable zip: download new versions from
-the [releases page](https://github.com/orioshavfx/Veil/releases).
+On Windows (installed with `Veil-windows-x64-setup.exe`) and Linux (`.deb` and AppImage) the app updates itself
+the same way. Windows and the `.deb` ask for administrator permission; the AppImage needs a folder you can
+write to. The portable Windows zip and builds from source do not update themselves: use the
+[releases page](https://github.com/orioshavfx/Veil/releases).
 
 ## Network access
 
 Besides your own traffic, the pings to your servers and the subscription URLs you add, Veil
-makes one kind of request of its own: on macOS it asks `github.com` for the latest release
+makes one kind of request of its own: it asks `github.com` for the latest release
 (`releases/latest/download/latest.json`) once at startup and when you click **Check for
-updates**; **Install and restart** then downloads `Veil.app.tar.gz` from the same release.
+updates**; **Install and restart** then downloads this system's package from the same release.
 GitHub redirects these downloads, so they can also come from `*.githubusercontent.com`.
 
 What GitHub sees: your IP address (your real one if the VPN is not connected at that moment;
 with the VPN connected the request goes through it, in TUN mode and in Proxy mode with the system
-proxy set, since the updater uses the macOS system proxy), the User-Agent
+proxy set, which the updater uses), the User-Agent
 `tauri-plugin-updater/<plugin version>` and an `Accept` header. The request is a plain GET of a
 fixed URL: your Veil version, servers, settings or any identifier are not sent, and there is no
 telemetry. Turn the startup check off in Settings → Updates → "Check for updates at startup";
@@ -122,6 +130,8 @@ Requirements: Rust 1.90 or newer, Xcode command line tools, `cargo install tauri
 
 ```
 bash app/build.sh               # dist/Veil.app, dist/Veil.zip, dist/Veil.app.tar.gz (+ .sig with a signing key)
+bash app/build-linux.sh         # dist/linux: .deb and AppImage
+bash app/build-windows.sh       # dist/windows-release: installer and portable zip (Windows, or cross-built)
 cargo test --workspace --locked # checks and tests
 ```
 
@@ -131,18 +141,24 @@ and DNS), `veil-cli` (debug CLI), `app/` (Tauri app and UI).
 
 ## Where things are
 
-- Logs: `~/Library/Logs/Veil/veil.log`; TUN helper: `/var/log/dev.veil.helper.log`.
+- Logs: `~/Library/Logs/Veil/veil.log` on macOS, `~/.local/state/veil/veil.log` on Linux,
+  `%LOCALAPPDATA%\Veil\veil.log` on Windows. TUN helper: `/var/log/dev.veil.helper.log` on macOS,
+  `journalctl -u dev.veil.helper` on Linux, `%ProgramData%\Veil\helper\helper.log` on Windows.
 - Settings and profiles (the data folder): `~/Library/Application Support/dev.veil.veil` on macOS,
-  `%APPDATA%\veil\veil\data` on Windows. Optional `geoip.dat` / `geosite.dat` go here too.
+  `~/.local/share/veil` on Linux, `%APPDATA%\veil\veil\data` on Windows. Optional `geoip.dat` / `geosite.dat` go here too.
 - Subscriptions are fetched from the URLs you add (`crates/veil-config`). The only other request
   is the update check to github.com (see [Network access](#network-access)); there are no built-in
   server or subscription addresses, no geo-list downloads and no telemetry.
 
 ## If the network stops working
 
-Quit Veil first. If the internet is still down:
+Quit Veil first. If the internet is still down, lift the kill switch (Veil blocks again when it starts, until
+you turn the kill switch off in its settings).
+
+macOS:
 
 ```
+sudo pfctl -a dev.veil -F all                  # the kill switch
 networksetup -setdnsservers Wi-Fi Empty        # use the DNS from DHCP again (replace Wi-Fi with your service name)
 networksetup -setwebproxystate Wi-Fi off
 networksetup -setsecurewebproxystate Wi-Fi off
@@ -151,7 +167,24 @@ networksetup -setsocksfirewallproxystate Wi-Fi off
 
 `networksetup -listallnetworkservices` lists your service names.
 
+Linux:
+
+```
+sudo systemctl stop dev.veil.helper
+sudo rm -f /var/lib/veil-helper/killswitch.json
+sudo nft delete table inet veil
+```
+
+Windows (it asks for administrator permission):
+
+```
+powershell -ExecutionPolicy Bypass -File "C:\Program Files\Veil\veil-rescue.ps1"
+```
+
 ## Remove the TUN helper
+
+Windows: remove Veil in Settings → Apps. Linux: remove the `.deb` (`sudo apt remove veil`); with the AppImage, the
+commands of [app/src-tauri/linux/prerm.sh](app/src-tauri/linux/prerm.sh) as root. macOS:
 
 ```
 sudo launchctl bootout system/dev.veil.helper
