@@ -27,7 +27,15 @@ if [ "$actual" != "$EXPECTED" ]; then
   exit 1
 fi
 
-unzip -q -o "$work/wintun.zip" "wintun/bin/amd64/wintun.dll" -d "$work/x" || { echo "wintun.dll not found in the archive" >&2; exit 1; }
+DLL="wintun/bin/amd64/wintun.dll"
+# Git Bash does not always ship unzip; Python can read the archive as well.
+if command -v unzip >/dev/null 2>&1; then
+  unzip -q -o "$work/wintun.zip" "$DLL" -d "$work/x" || { echo "wintun.dll not found in the archive" >&2; exit 1; }
+else
+  PY="$(command -v python3 || command -v python)" || { echo "need unzip or python to unpack wintun" >&2; exit 1; }
+  "$PY" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract(sys.argv[2], sys.argv[3])' \
+    "$work/wintun.zip" "$DLL" "$work/x" || { echo "wintun.dll not found in the archive" >&2; exit 1; }
+fi
 # A broken download must not replace a working file.
 if [ "$(wc -c < "$work/x/wintun/bin/amd64/wintun.dll")" -lt 10000 ]; then
   echo "wintun.dll looks too small" >&2

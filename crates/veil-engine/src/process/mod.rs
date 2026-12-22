@@ -42,6 +42,8 @@ pub(crate) mod lnk {
     fn utf16_at(b: &[u8], off: usize) -> Option<String> {
         let rest = b.get(off..)?;
         let mut units = Vec::new();
+        // `as_chunks` would raise the minimum Rust version for nothing.
+        #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
         for pair in rest.chunks_exact(2) {
             let u = u16::from_le_bytes([pair[0], pair[1]]);
             if u == 0 {
