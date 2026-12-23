@@ -279,7 +279,7 @@ def many(host, count, n):
     """`count` downloads at once; how many were complete."""
 
     def run():
-        good, want, lock = [0], stream_sha(n), threading.Lock()
+        good, want, lock, reasons = [0], stream_sha(n), threading.Lock(), {}
 
         def one():
             try:
@@ -289,20 +289,25 @@ def many(host, count, n):
                     while left > 0 and (part := s.recv(65536)):
                         h.update(part)
                         left -= len(part)
-                if h.hexdigest() == want:
-                    with lock:
-                        good[0] += 1
-            except OSError:
-                pass
+                error = "" if h.hexdigest() == want else f"{n - left} of {n} bytes"
+            except OSError as e:
+                error = f"{type(e).__name__} {e}"
+            with lock:
+                good[0] += not error
+                if error:
+                    reasons[error] = reasons.get(error, 0) + 1
 
         threads = [threading.Thread(target=one) for _ in range(count)]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
-        return good[0]
+        return [good[0], reasons]
 
-    return as_user(run, timeout=120) or 0
+    good, reasons = as_user(run, timeout=120) or [0, {}]
+    for why, times in list(reasons.items())[:5]:
+        print(f"       {times} x {why}")
+    return good
 
 
 def sees_the_end(host):

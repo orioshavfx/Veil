@@ -68,9 +68,6 @@ jobs:
       # The real helper and nftables against a fake internet, in network namespaces of their own.
       - name: Kill switch, live
         run: sudo python3 app/linux-kit/killswitch-netns-test.py target/debug/veil-helper
-      # The same with a small VPN server and real traffic: leaks, loops, lost packets, memory.
-      - name: Tunnel, live
-        run: sudo python3 -u app/linux-kit/tunnel-netns-test.py target/debug/veil-helper --soak 1
       - name: Script syntax
         run: |
           bash -n app/build-linux.sh && bash -n app/build-windows.sh
@@ -101,6 +98,9 @@ jobs:
           name: linux-packages
           path: dist/linux/*
           if-no-files-found: error
+      # The helper of these packages with a small VPN server and real traffic: leaks, loops, lost packets, memory.
+      - name: Tunnel, live
+        run: sudo python3 -u app/linux-kit/tunnel-netns-test.py target/release/veil-helper --soak 1
 
   windows:
     runs-on: windows-latest

@@ -13,6 +13,8 @@ a prerelease first.
   an upload to a slow site was kept in memory whole.
 - Linux without systemd-resolved: when the system rewrote `/etc/resolv.conf` during a session (a new network),
   names were asked past the tunnel, and disconnecting put the DNS server of the old network back.
+- Linux: with very many downloads at once a site could take 5 seconds to open: questions to the resolver were
+  pushed out of the tunnel's queue. The queue is longer.
 - Linux: a helper that crashed left the route to the VPN server behind.
 - Windows: TUN mode could take all memory and CPU: multicast and broadcast went around in a loop through the
   tunnel. They are no longer relayed.

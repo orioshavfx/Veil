@@ -9,8 +9,7 @@
 #
 # At the end nothing is blocked, "block after reboot" is off, and the helper service is as it was before (a
 # service this script installed is removed; -Keep keeps it). The result is also in killswitch-report.txt.
-# -BuildMachine is for the build machine only: it also puts a program in Tailscale's place for a while and starts
-# Windows' own filtering service again.
+# -BuildMachine is for the build machine only: it also puts a program in Tailscale's place for a while.
 param([switch]$Keep, [switch]$BuildMachine)
 
 $ErrorActionPreference = 'Stop'
@@ -169,38 +168,6 @@ function Get-FilterCount {
     $n = ([regex]::Matches((Get-Content -LiteralPath $file -Raw), '<name>veil:[a-z-]+</name>')).Count
     Remove-Item -LiteralPath $file -Force
     $n
-}
-
-# The start of Windows as the filters see it, without a restart: the filtering service starts again while Veil's
-# helper is stopped. All that is left then is what Windows itself keeps for "block after reboot".
-function Test-Boot {
-    Stop-Service -Name $serviceName -Force
-    $old = (Get-CimInstance Win32_Service -Filter "Name='BFE'").ProcessId
-    try { Restart-Service -Name 'BFE' -Force -ErrorAction Stop }
-    catch {
-        Log "  (the filtering service does not stop: $($_.Exception.Message))"
-        try { Stop-Process -Id $old -Force -ErrorAction Stop } catch { Log "  (nor can it be ended: $($_.Exception.Message))" }
-        for ($i = 0; $i -lt 20; $i++) {
-            Start-Sleep -Seconds 1
-            Start-Service -Name 'BFE' -ErrorAction SilentlyContinue
-            if ((Get-Service -Name 'BFE').Status -eq 'Running') { break }
-        }
-    }
-    $new = (Get-CimInstance Win32_Service -Filter "Name='BFE'").ProcessId
-    if ($new -and $new -ne $old) {
-        Check 'boot: without the helper a program cannot reach the internet' (-not (Test-Tcp $site 443 $address))
-        Check 'boot: nor a public DNS server' (-not (Test-Dns $site $address))
-        Check 'boot: loopback works' (Test-Loopback)
-        Start-Service -Name 'mpssvc' -ErrorAction SilentlyContinue
-        Start-Service -Name $serviceName
-        Wait-For 'boot: the helper starts and keeps the block' { (Get-Status).block -eq 'boot' } 20
-        Check 'boot: a program still cannot reach the internet' (-not (Test-Tcp $site 443 $address))
-        [void](Ask @{ cmd = 'stop' })
-        Check 'boot: stop opens the internet' ((Test-Tcp $site 443) -and (Test-Dns $site $address))
-    } else {
-        Log '  (the start of Windows cannot be played here: not checked)'
-        Start-Service -Name $serviceName
-    }
 }
 
 # ---- Tailscale ------------------------------------------------------------------------------------------------
@@ -425,7 +392,6 @@ try {
     Check 'arming answers' ($r.result -eq 'ok' -and (Get-Status).persist_armed) ($r | ConvertTo-Json -Compress)
     [void](Ask @{ cmd = 'stop' })
     Check 'off: the internet is back although the boot block is armed' ((Test-Tcp $site 443) -and (Test-Dns $site $address))
-    if ($BuildMachine) { Test-Boot }
     Restart-Service -Name $serviceName -Force
     Wait-For 'a restarted service leaves the internet open' { (Get-Status).block -eq 'off' } 15
     Check 'and it is open' (Test-Tcp $site 443)

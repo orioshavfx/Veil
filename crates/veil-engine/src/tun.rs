@@ -39,6 +39,10 @@ const TUN_PREFIX: u8 = 15;
 /// What the system resolver is pointed at; every UDP/53 packet is answered anyway.
 pub const DNS_ADDR: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 const TUN_ADDR6: Ipv6Addr = Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1);
+/// Packets that wait for us in the kernel. With the usual 500 the acknowledgements of many downloads at once push
+/// out questions to the resolver, which programs repeat only after seconds.
+#[cfg(target_os = "linux")]
+const TX_QUEUE: u32 = 5000;
 const FAKE_TTL: u32 = 300;
 const UDP_IDLE: Duration = Duration::from_secs(60);
 /// Resolvers use a new port for each question, so an answered one is hardly ever followed by another.
@@ -508,7 +512,9 @@ impl Tun {
         let builder = builder.name(veil_sysproxy::TUN_ADAPTER_NAME);
         // A fixed name, so the kill switch's nftables rules can name the device (see `killswitch::nft`).
         #[cfg(target_os = "linux")]
-        let builder = builder.name(LINUX_TUN_NAME);
+        let builder = builder.name(LINUX_TUN_NAME).with(|b| {
+            b.tx_queue_len(TX_QUEUE);
+        });
         let builder = builder.ipv4(TUN_ADDR, TUN_PREFIX, None);
         #[cfg(target_os = "linux")]
         let v6 = new_devices_have_ipv6(std::path::Path::new("/proc/sys/net/ipv6"));
