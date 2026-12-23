@@ -28,13 +28,27 @@ use veil_config::ServerConfig;
 
 use crate::engine::Shared;
 
+/// The device name on Linux. The kill switch's rules name it, so it is fixed (it must pass
+/// `killswitch::nft::valid_tun_name_nft`).
+#[cfg(target_os = "linux")]
+pub const LINUX_TUN_NAME: &str = "veil0";
 const TUN_ADDR: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+/// The broadcast address of the adapter's /15.
+const TUN_BROADCAST: Ipv4Addr = Ipv4Addr::new(198, 19, 255, 255);
 const TUN_PREFIX: u8 = 15;
 /// What the system resolver is pointed at; every UDP/53 packet is answered anyway.
 pub const DNS_ADDR: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 const TUN_ADDR6: Ipv6Addr = Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1);
+/// Packets that wait for us in the kernel. With the usual 500 the acknowledgements of many downloads at once push
+/// out questions to the resolver, which programs repeat only after seconds.
+#[cfg(target_os = "linux")]
+const TX_QUEUE: u32 = 5000;
 const FAKE_TTL: u32 = 300;
 const UDP_IDLE: Duration = Duration::from_secs(60);
+/// Resolvers use a new port for each question, so an answered one is hardly ever followed by another.
+const DNS_IDLE: Duration = Duration::from_secs(5);
+/// Room for one packet from the TUN. Every UDP flow keeps such a buffer for as long as it lasts.
+const PACKET: usize = 2048;
 /// Tried after the system DNS server, which may be unreachable or censor answers.
 const FALLBACK_DNS: [IpAddr; 3] = [
     IpAddr::V4(Ipv4Addr::new(77, 88, 8, 8)),
@@ -56,6 +70,46 @@ pub fn physical_bypass() -> Result<(String, Bypass)> {
     physical_net().map(|(phys, bypass, _)| (phys, bypass))
 }
 
+/// Addresses of a server host name, resolved over the physical interface with the DNS servers
+/// the bypass uses. Never the system resolver: while a TUN is up it answers with fake addresses
+/// (see [`FakeIp`]). A literal address is returned as it is. Used by the kill switch helper,
+/// which resolves the server itself and then dials the address (see `ServerConfig::pinned`).
+pub async fn resolve_server(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
+    let addr = Address::from_host(host, port);
+    if let Address::Socket(sa) = addr {
+        return Ok(vec![sa.ip()]);
+    }
+    let bypass = tokio::task::spawn_blocking(physical_for_resolution).await.map_err(io::Error::other)??;
+    let addrs = dial::resolve_with(&addr, Some(&bypass)).await?;
+    Ok(addrs.into_iter().map(|a| a.ip()).collect())
+}
+
+/// The physical bypass seen the last time the default route was not a tunnel's. While a TUN
+/// holds the default route, the physical interface can no longer be read from the route.
+static LAST_PHYSICAL: Mutex<Option<Bypass>> = Mutex::new(None);
+
+/// The bypass the kill switch helper uses for its own sockets (its downloads and lookups): the
+/// physical interface, even while a TUN holds the default route. Blocking: it runs `route`.
+pub fn helper_bypass() -> io::Result<Bypass> {
+    physical_for_resolution()
+}
+
+/// The bypass for the helper's own lookups: the current physical one when the default route
+/// shows it, otherwise the one seen last (a TUN is up, and its routes name the tunnel instead).
+fn physical_for_resolution() -> io::Result<Bypass> {
+    match physical_bypass() {
+        Ok((phys, bypass)) if !phys.starts_with("utun") => {
+            *LAST_PHYSICAL.lock().unwrap() = Some(bypass.clone());
+            Ok(bypass)
+        }
+        _ => LAST_PHYSICAL
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| io::Error::other("no physical network known (offline?)")),
+    }
+}
+
 /// Like [`physical_bypass`], plus the system's own DNS servers (without the fallbacks).
 fn physical_net() -> Result<(String, Bypass, Vec<IpAddr>)> {
     let phys = veil_sysproxy::default_interface()?;
@@ -65,10 +119,14 @@ fn physical_net() -> Result<(String, Bypass, Vec<IpAddr>)> {
     Ok((phys, Bypass { if_index, dns }, sys))
 }
 
-/// System DNS servers usable directly: not loopback and not our own TUN resolver.
+/// Tailscale's resolver answers only on Tailscale's own device, never on the physical one.
+const TAILSCALE_DNS: [&str; 2] = ["100.100.100.100", "fd7a:115c:a1e0::53"];
+
+/// System DNS servers usable directly: not loopback, not our own TUN resolver, not Tailscale's.
 fn filter_system_dns(sys: Vec<IpAddr>) -> Vec<IpAddr> {
     sys.into_iter()
         .filter(|ip| !ip.is_loopback() && !FakeIp::is_fake(*ip) && *ip != IpAddr::V4(DNS_ADDR))
+        .filter(|ip| !TAILSCALE_DNS.iter().any(|t| t.parse::<IpAddr>().is_ok_and(|t| t == *ip)))
         .collect()
 }
 
@@ -337,7 +395,12 @@ mod nrpt {
 }
 
 impl Tun {
-    pub(crate) async fn start(shared: Arc<Shared>, opts: TunOptions, server: &ServerConfig) -> Result<Self> {
+    pub(crate) async fn start(
+        shared: Arc<Shared>,
+        opts: TunOptions,
+        server: &ServerConfig,
+        endpoints: &[IpAddr],
+    ) -> Result<Self> {
         #[cfg(unix)]
         if unsafe { libc::geteuid() } != 0 {
             anyhow::bail!("TUN mode needs root: run with sudo");
@@ -368,6 +431,8 @@ impl Tun {
         if let Some(gw) = gateway {
             let _ = blocking(move || veil_sysproxy::cleanup_orphan_host_routes(gw)).await;
         }
+        #[cfg(target_os = "linux")]
+        let _ = blocking(veil_sysproxy::cleanup_orphan_host_routes).await;
 
         step("starting the adapter");
         let result = match Self::bring_up(shared, &opts, state).await {
@@ -383,7 +448,7 @@ impl Tun {
             // From here on the system depends on this process: have someone watch it.
             #[cfg(windows)]
             veil_sysproxy::spawn_tun_guard();
-            tun.server_changed(server).await;
+            tun.server_changed(server, endpoints).await;
             // Last, with the stack running and the server reachable around the tunnel.
             #[cfg(windows)]
             if !crate::engine::shutting_down() {
@@ -445,9 +510,19 @@ impl Tun {
         // A fixed alias: cleanup and veil-rescue.ps1 recognise our adapter by it (and its address).
         #[cfg(windows)]
         let builder = builder.name(veil_sysproxy::TUN_ADAPTER_NAME);
+        // A fixed name, so the kill switch's nftables rules can name the device (see `killswitch::nft`).
+        #[cfg(target_os = "linux")]
+        let builder = builder.name(LINUX_TUN_NAME).with(|b| {
+            b.tx_queue_len(TX_QUEUE);
+        });
+        let builder = builder.ipv4(TUN_ADDR, TUN_PREFIX, None);
+        #[cfg(target_os = "linux")]
+        let v6 = new_devices_have_ipv6(std::path::Path::new("/proc/sys/net/ipv6"));
+        #[cfg(not(target_os = "linux"))]
+        let v6 = true;
+        // Without IPv6 in the system there is nothing to capture, and the address would fail the whole start.
+        let builder = if v6 { builder.ipv6(TUN_ADDR6, 64) } else { builder };
         let dev = builder
-            .ipv4(TUN_ADDR, TUN_PREFIX, None)
-            .ipv6(TUN_ADDR6, 64)
             .mtu(opts.mtu)
             .build_async()
             .context("cannot create TUN device (on Windows: run as administrator, wintun.dll next to the exe)")?;
@@ -585,6 +660,11 @@ impl Tun {
         })
     }
 
+    /// The device name the system gave the adapter.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// True once the packet loop has ended on its own: the tunnel no longer works and
     /// the owner should stop it and report "disconnected".
     pub(crate) fn is_dead(&self) -> bool {
@@ -632,18 +712,24 @@ impl Tun {
         }
     }
 
-    /// Routes the (new) proxy server's address around the tunnel.
+    /// Routes the (new) proxy server's addresses around the tunnel: every address in `endpoints`
+    /// when the engine dials a list, otherwise the ones the server name resolves to.
     /// The server is remembered even without a gateway: the network watcher routes it
     /// once there is one, and again through every new gateway.
-    pub(crate) async fn server_changed(&self, server: &ServerConfig) {
-        let addr = Address::from_host(&server.address, server.port);
-        let ips: Vec<IpAddr> = match dial::resolve(&addr).await {
-            Ok(a) => a.iter().map(|s| s.ip()).collect(),
-            Err(e) => {
-                tracing::warn!("cannot resolve server for host route: {e}");
-                return;
+    pub(crate) async fn server_changed(&self, server: &ServerConfig, endpoints: &[IpAddr]) {
+        let resolved: Vec<IpAddr> = if endpoints.is_empty() {
+            let addr = Address::from_host(&server.address, server.port);
+            match dial::resolve(&addr).await {
+                Ok(a) => a.iter().map(|s| s.ip()).collect(),
+                Err(e) => {
+                    tracing::warn!("cannot resolve server for host route: {e}");
+                    return;
+                }
             }
+        } else {
+            Vec::new()
         };
+        let ips = host_route_ips(endpoints, resolved);
         // Held across the route changes: the watcher must not re-route meanwhile.
         let mut net = self.net.lock().await;
         for ip in &ips {
@@ -798,6 +884,13 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.context("blocking task failed")
 }
 
+/// Linux: whether a new network device can take an IPv6 address. Not when IPv6 is off in the kernel
+/// (`ipv6.disable=1`: no `sysctls` folder) or turned off for new devices (`disable_ipv6`).
+#[cfg(target_os = "linux")]
+fn new_devices_have_ipv6(sysctls: &std::path::Path) -> bool {
+    std::fs::read_to_string(sysctls.join("conf/default/disable_ipv6")).is_ok_and(|v| v.trim() == "0")
+}
+
 async fn undo_routes(name: String, phys: String, scoped_default: bool) {
     let _ = blocking(move || {
         veil_sysproxy::remove_tun_routes(&name);
@@ -806,6 +899,20 @@ async fn undo_routes(name: String, phys: String, scoped_default: bool) {
         }
     })
     .await;
+}
+
+/// The addresses that get a host route around the tunnel: the endpoints the engine dials when it
+/// was given a list (every one of them, so a new address does not go through the TUN), otherwise
+/// the addresses the server name resolved to. Duplicates are dropped, order kept.
+fn host_route_ips(endpoints: &[IpAddr], resolved: Vec<IpAddr>) -> Vec<IpAddr> {
+    let source = if endpoints.is_empty() { resolved } else { endpoints.to_vec() };
+    let mut ips: Vec<IpAddr> = Vec::with_capacity(source.len());
+    for ip in source {
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    ips
 }
 
 /// Adds host routes through `gw`; returns the ones added. Blocking.
@@ -853,7 +960,19 @@ fn spawn_net_watch(
             let name = tun_name.clone();
             let seen = blocking(move || probe_network(&name)).await.ok().flatten();
             let mut cfg = net.lock().await;
-            let Some(next) = debounce.feed(&cfg.state, seen) else { continue };
+            let Some(next) = debounce.feed(&cfg.state, seen) else {
+                // The same network, but its manager may have written its DNS servers over ours.
+                #[cfg(target_os = "linux")]
+                if debounce.candidate.is_none() && !debounce.force_refresh {
+                    let backup = dns_backup.clone();
+                    match blocking(move || veil_sysproxy::dns_keep(&[IpAddr::V4(DNS_ADDR)], &backup)).await.and_then(|r| r) {
+                        Ok(true) => tracing::info!("DNS setting was replaced: pointed at the tunnel again"),
+                        Ok(false) => {}
+                        Err(e) => tracing::warn!("re-applying DNS override: {e:#}"),
+                    }
+                }
+                continue;
+            };
             if let Err(e) = reroute(&mut cfg, next, routes, &tun_name, &dns_backup).await {
                 tracing::warn!("network changed, but following it failed (will retry): {e:#}");
                 debounce.mark_refresh();
@@ -940,12 +1059,25 @@ fn target(fake: &FakeIp, dst: SocketAddr) -> Option<Address> {
     }
 }
 
+/// Multicast and broadcast (mDNS, LLMNR, SSDP) are never relayed. On Windows `IP_UNICAST_IF` does not pin
+/// them, so a relayed datagram comes back through the TUN as a new flow, which is relayed again, without end.
+/// A relay would be useless anyway: the answers come from other addresses than the one it is connected to.
+fn is_group(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_multicast() || v4.is_broadcast() || v4 == TUN_BROADCAST,
+        IpAddr::V6(v6) => v6.is_multicast(),
+    }
+}
+
 async fn handle_udp(shared: &Shared, fake: &FakeIp, mut udp: IpStackUdpStream) -> io::Result<()> {
     let dst = udp.peer_addr();
-    let mut buf = vec![0u8; 64 * 1024];
+    if is_group(dst.ip()) {
+        return Ok(());
+    }
+    let mut buf = vec![0u8; PACKET];
     if dst.port() == 53 {
         loop {
-            let n = tokio::time::timeout(UDP_IDLE, udp.read(&mut buf)).await.unwrap_or(Ok(0))?;
+            let n = tokio::time::timeout(DNS_IDLE, udp.read(&mut buf)).await.unwrap_or(Ok(0))?;
             if n == 0 {
                 return Ok(());
             }
@@ -965,17 +1097,19 @@ async fn handle_udp(shared: &Shared, fake: &FakeIp, mut udp: IpStackUdpStream) -
     let remote = *dial::resolve(&target).await?.first().unwrap();
     let sock = dial::udp_socket_for(remote.ip()).await?;
     sock.connect(remote).await?;
-    let mut rbuf = vec![0u8; 64 * 1024];
+    // Datagrams from outside can be larger. Only the part of the buffer that is used costs memory.
+    let mut rbuf = Vec::with_capacity(64 * 1024);
     loop {
+        rbuf.clear();
         tokio::select! {
             r = tokio::time::timeout(UDP_IDLE, udp.read(&mut buf)) => {
                 let n = r.unwrap_or(Ok(0))?;
                 if n == 0 { return Ok(()); }
                 sock.send(&buf[..n]).await?;
             }
-            r = sock.recv(&mut rbuf) => {
-                let n = r?;
-                udp.write_all(&rbuf[..n]).await?;
+            r = sock.recv_buf(&mut rbuf) => {
+                r?;
+                udp.write_all(&rbuf).await?;
             }
         }
     }
@@ -1009,6 +1143,43 @@ async fn forward_dns(query: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_addresses_are_not_relayed() {
+        for ip in ["224.0.0.251", "224.0.0.252", "239.255.255.250", "255.255.255.255", "198.19.255.255", "ff02::fb", "ff02::1:3", "::ffff:224.0.0.251"] {
+            assert!(is_group(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["1.1.1.1", "192.168.1.10", "198.18.0.2", "2001:db8::1", "fe80::1"] {
+            assert!(!is_group(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn host_routes_follow_the_endpoint_list() {
+        let a: IpAddr = "203.0.113.7".parse().unwrap();
+        let b: IpAddr = "203.0.113.8".parse().unwrap();
+        let v6: IpAddr = "2001:db8::7".parse().unwrap();
+        // With a list, the resolved names are ignored: every endpoint gets its route.
+        assert_eq!(host_route_ips(&[a, b, v6], vec![a]), vec![a, b, v6]);
+        // Duplicates in the list are routed once.
+        assert_eq!(host_route_ips(&[a, b, a], Vec::new()), vec![a, b]);
+        // Without a list, the single-host behaviour: what the name resolved to.
+        assert_eq!(host_route_ips(&[], vec![b, a, b]), vec![b, a]);
+        assert!(host_route_ips(&[], Vec::new()).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ipv6_is_left_out_where_the_system_has_none() {
+        let dir = std::env::temp_dir().join(format!("veil-v6-{}", std::process::id()));
+        assert!(!new_devices_have_ipv6(&dir), "IPv6 off in the kernel");
+        std::fs::create_dir_all(dir.join("conf/default")).unwrap();
+        for (value, on) in [("0\n", true), ("1\n", false)] {
+            std::fs::write(dir.join("conf/default/disable_ipv6"), value).unwrap();
+            assert_eq!(new_devices_have_ipv6(&dir), on);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn fake_pool() {
@@ -1114,6 +1285,8 @@ mod tests {
 
     #[test]
     fn system_dns_filtering_and_fallbacks() {
+        let ts = filter_system_dns(vec![ip("100.100.100.100"), ip("fd7a:115c:a1e0::53"), ip("100.64.0.1")]);
+        assert_eq!(ts, vec![ip("100.64.0.1")], "only Tailscale's resolver is dropped");
         let sys = filter_system_dns(vec![ip("127.0.0.1"), IpAddr::V4(DNS_ADDR), ip("198.18.0.9"), ip("192.168.1.1")]);
         assert_eq!(sys, vec![ip("192.168.1.1")]);
         assert_eq!(with_fallbacks(&sys), vec![ip("192.168.1.1"), ip("77.88.8.8"), ip("1.1.1.1"), ip("8.8.8.8")]);

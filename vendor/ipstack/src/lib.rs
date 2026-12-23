@@ -12,7 +12,23 @@ use tokio::{
 
 pub(crate) type PacketSender = UnboundedSender<NetworkPacket>;
 pub(crate) type PacketReceiver = UnboundedReceiver<NetworkPacket>;
-pub(crate) type SessionCollection = AHashMap<NetworkTuple, PacketSender>;
+/// The sessions by address, each with a number: a new one may have the address of one that is just ending.
+pub(crate) type SessionCollection = AHashMap<NetworkTuple, (u64, PacketSender)>;
+
+/// Held by a session. Takes it out of the collection when it ends.
+#[derive(Debug)]
+pub struct SessionGuard {
+    remove: UnboundedSender<(NetworkTuple, u64)>,
+    tuple: NetworkTuple,
+    id: u64,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        // Nobody listens when the stack itself is gone.
+        _ = self.remove.send((self.tuple, self.id));
+    }
+}
 
 mod error;
 mod packet;
@@ -310,7 +326,8 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     accept_sender: UnboundedSender<IpStackStream>,
 ) -> JoinHandle<Result<()>> {
     let mut sessions: SessionCollection = AHashMap::new();
-    let (session_remove_tx, mut session_remove_rx) = mpsc::unbounded_channel::<NetworkTuple>();
+    let (session_remove_tx, mut session_remove_rx) = mpsc::unbounded_channel::<(NetworkTuple, u64)>();
+    let mut next_id = 0;
     let pi = config.packet_information;
     let offset = if pi && cfg!(unix) { 4 } else { 0 };
     let mut buffer = vec![0_u8; config.mtu as usize + offset];
@@ -320,7 +337,7 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         loop {
             select! {
                 Ok(n) = device.read(&mut buffer) => {
-                    if let Err(e) = process_device_read(&buffer[offset..n], &mut sessions, &session_remove_tx, &up_pkt_sender, &config, &accept_sender).await {
+                    if let Err(e) = process_device_read(&buffer[offset..n], &mut sessions, &mut next_id, &session_remove_tx, &up_pkt_sender, &config, &accept_sender).await {
                         let io_err: std::io::Error = e.into();
                         if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
                             log::trace!("Received junk data: {io_err}");
@@ -329,9 +346,11 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         }
                     }
                 }
-                Some(network_tuple) = session_remove_rx.recv() => {
-                    sessions.remove(&network_tuple);
-                    log::debug!("session destroyed: {network_tuple}");
+                Some((network_tuple, id)) = session_remove_rx.recv() => {
+                    if sessions.get(&network_tuple).is_some_and(|s| s.0 == id) {
+                        sessions.remove(&network_tuple);
+                        log::debug!("session destroyed: {network_tuple}");
+                    }
                 }
                 Some(packet) = up_pkt_receiver.recv() => {
                     process_upstream_recv(packet, &mut device, #[cfg(unix)]pi).await?;
@@ -344,12 +363,13 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 async fn process_device_read(
     data: &[u8],
     sessions: &mut SessionCollection,
-    session_remove_tx: &UnboundedSender<NetworkTuple>,
+    next_id: &mut u64,
+    session_remove_tx: &UnboundedSender<(NetworkTuple, u64)>,
     up_pkt_sender: &PacketSender,
     config: &IpStackConfig,
     accept_sender: &UnboundedSender<IpStackStream>,
 ) -> Result<()> {
-    let Ok(packet) = NetworkPacket::parse(data) else {
+    let Ok(mut packet) = NetworkPacket::parse(data) else {
         let stream = IpStackStream::UnknownNetwork(data.to_owned());
         accept_sender.send(stream)?;
         return Ok(());
@@ -369,28 +389,25 @@ async fn process_device_read(
     }
 
     let network_tuple = packet.network_tuple();
-    match sessions.entry(network_tuple) {
-        std::collections::hash_map::Entry::Occupied(entry) => {
-            let len = packet.payload.as_ref().map(|p| p.len()).unwrap_or(0);
-            log::trace!("packet sent to stream: {network_tuple} len {len}");
-            entry.get().send(packet).map_err(std::io::Error::other)?;
+    if let Some((_, sender)) = sessions.get(&network_tuple) {
+        match sender.send(packet) {
+            Ok(()) => return Ok(()),
+            // The session has just ended: this packet begins a new one.
+            Err(e) => packet = e.0,
         }
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-            let ip_stack_stream = create_stream(packet, config, up_pkt_sender.clone(), Some(tx))?;
-            let session_remove_tx = session_remove_tx.clone();
-            tokio::spawn(async move {
-                rx.await.ok();
-                if let Err(e) = session_remove_tx.send(network_tuple) {
-                    log::error!("Failed to send session removal for {network_tuple}: {e}");
-                }
-            });
-            let packet_sender = ip_stack_stream.stream_sender()?;
-            accept_sender.send(ip_stack_stream)?;
-            entry.insert(packet_sender);
-            log::debug!("session created: {network_tuple}");
-        }
+        sessions.remove(&network_tuple);
     }
+    *next_id += 1;
+    let guard = SessionGuard {
+        remove: session_remove_tx.clone(),
+        tuple: network_tuple,
+        id: *next_id,
+    };
+    let ip_stack_stream = create_stream(packet, config, up_pkt_sender.clone(), Some(guard))?;
+    let packet_sender = ip_stack_stream.stream_sender()?;
+    sessions.insert(network_tuple, (*next_id, packet_sender));
+    accept_sender.send(ip_stack_stream)?;
+    log::debug!("session created: {network_tuple}");
     Ok(())
 }
 
@@ -398,18 +415,20 @@ fn create_stream(
     packet: NetworkPacket,
     cfg: &IpStackConfig,
     up_pkt_sender: PacketSender,
-    msgr: Option<::tokio::sync::oneshot::Sender<()>>,
+    session: Option<SessionGuard>,
 ) -> Result<IpStackStream> {
     let src_addr = packet.src_addr();
     let dst_addr = packet.dst_addr();
     match packet.transport_header() {
         TransportHeader::Tcp(h) => {
-            let stream = IpStackTcpStream::new(src_addr, dst_addr, h.clone(), up_pkt_sender, cfg.mtu, msgr, cfg.tcp_config.clone())?;
+            let len = packet.payload.as_ref().map_or(0, Vec::len);
+            let config = cfg.tcp_config.clone();
+            let stream = IpStackTcpStream::new(packet.network_tuple(), h.clone(), len, up_pkt_sender, cfg.mtu, session, config)?;
             Ok(IpStackStream::Tcp(stream))
         }
         TransportHeader::Udp(_) => {
             let payload = packet.payload.unwrap_or_default();
-            let stream = IpStackUdpStream::new(src_addr, dst_addr, payload, up_pkt_sender, cfg.mtu, cfg.udp_timeout, msgr);
+            let stream = IpStackUdpStream::new(src_addr, dst_addr, payload, up_pkt_sender, cfg.mtu, cfg.udp_timeout, session);
             Ok(IpStackStream::Udp(stream))
         }
         TransportHeader::Unknown => Err(IpStackError::UnsupportedTransportProtocol),

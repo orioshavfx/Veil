@@ -22,8 +22,9 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, DNS_INTERFACE_SETTINGS,
     DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2, FreeMibTable,
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
-    GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, GetIpForwardTable2, IP_ADAPTER_ADDRESSES_LH,
-    InitializeIpForwardEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, SetInterfaceDnsSettings,
+    GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, GetIpForwardTable2, GetIpInterfaceEntry,
+    IP_ADAPTER_ADDRESSES_LH, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+    MIB_IPINTERFACE_ROW, SetInterfaceDnsSettings,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinInet::{
@@ -253,6 +254,13 @@ fn luid_to_guid(luid: &NET_LUID_LH) -> Result<GUID> {
     Ok(guid)
 }
 
+/// The LUID of the interface named `alias`: it identifies the interface in packet filter rules, and a new
+/// adapter of the same name gets another one.
+pub fn interface_luid(alias: &str) -> Result<u64> {
+    let luid = alias_to_luid(alias)?;
+    Ok(unsafe { luid.Value })
+}
+
 pub fn interface_index(alias: &str) -> Result<NonZeroU32> {
     let luid = alias_to_luid(alias)?;
     let mut idx = 0u32;
@@ -306,38 +314,49 @@ struct BestDefault {
     index: NonZeroU32,
 }
 
+/// The IPv4 metric of an interface; 0 when it cannot be read.
+fn interface_metric(luid: &NET_LUID_LH) -> u32 {
+    let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+    row.Family = AF_INET;
+    row.InterfaceLuid = *luid;
+    if unsafe { GetIpInterfaceEntry(&raw mut row) } == NO_ERROR { row.Metric } else { 0 }
+}
+
 fn best_ipv4_default() -> Result<BestDefault> {
     let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
     let rc = unsafe { GetIpForwardTable2(AF_INET, &raw mut table) };
     if rc != NO_ERROR || table.is_null() {
         bail!("GetIpForwardTable2 failed with error {rc}");
     }
-    let result = (|| -> Result<BestDefault> {
-        let count = unsafe { (*table).NumEntries as usize };
-        let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) };
-        let mut best: Option<(u32, BestDefault)> = None;
-        for row in rows {
-            if row.DestinationPrefix.PrefixLength != 0 {
-                continue;
-            }
-            let Some(gw) = ip_from_sockaddr_inet(&row.NextHop) else { continue };
-            if gw.is_unspecified() {
-                continue;
-            }
-            let Ok(alias) = luid_to_alias(&row.InterfaceLuid) else { continue };
-            if alias.eq_ignore_ascii_case(TUN_ADAPTER_NAME) {
-                continue;
-            }
-            let Some(index) = NonZeroU32::new(row.InterfaceIndex) else { continue };
-            let metric = row.Metric;
-            if best.as_ref().is_none_or(|(m, _)| metric < *m) {
-                best = Some((metric, BestDefault { alias, gateway: gw, index }));
-            }
-        }
-        best.map(|(_, b)| b).context("no active IPv4 default route (offline?)")
-    })();
+    let count = unsafe { (*table).NumEntries as usize };
+    let best = best_default_of(unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) });
     unsafe { FreeMibTable(table.cast()) };
-    result
+    best.context("no active IPv4 default route (offline?)")
+}
+
+/// The default route Windows would use, the TUN's own left out.
+fn best_default_of(rows: &[MIB_IPFORWARD_ROW2]) -> Option<BestDefault> {
+    let mut best: Option<(u32, BestDefault)> = None;
+    for row in rows {
+        if row.DestinationPrefix.PrefixLength != 0 {
+            continue;
+        }
+        let Some(gateway) = ip_from_sockaddr_inet(&row.NextHop) else { continue };
+        if gateway.is_unspecified() {
+            continue;
+        }
+        let Ok(alias) = luid_to_alias(&row.InterfaceLuid) else { continue };
+        if alias.eq_ignore_ascii_case(TUN_ADAPTER_NAME) {
+            continue;
+        }
+        let Some(index) = NonZeroU32::new(row.InterfaceIndex) else { continue };
+        // Windows chooses by the sum of the route's and the interface's metric.
+        let metric = row.Metric.saturating_add(interface_metric(&row.InterfaceLuid));
+        if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+            best = Some((metric, BestDefault { alias, gateway, index }));
+        }
+    }
+    best.map(|(_, b)| b)
 }
 
 pub fn default_interface() -> Result<String> {
@@ -638,8 +657,6 @@ pub fn tun_cleanup_if_orphaned() -> Option<CleanupReport> {
 }
 
 pub fn tun_cleanup_own() {}
-
-pub fn tun_cleanup_session_end() {}
 
 pub fn tun_leftovers_suspected() -> bool {
     false

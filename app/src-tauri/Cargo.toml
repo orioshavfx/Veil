@@ -18,14 +18,12 @@ serde.workspace = true
 serde_json.workspace = true
 semver = "1"
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+# In-app updates from GitHub Releases.
+tauri-plugin-updater = "2.14"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
-
-# In-app updates from GitHub Releases: macOS only (the Windows build is a portable zip).
-[target.'cfg(target_os = "macos")'.dependencies]
-tauri-plugin-updater = "2.14"
 
 [dev-dependencies]
 base64.workspace = true
@@ -38,6 +36,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

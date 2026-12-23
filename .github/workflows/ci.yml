@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # By hand, for a branch without a pull request.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,7 +15,7 @@ env:
 
 jobs:
   macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,7 +52,9 @@ jobs:
             libxdo-dev \
             patchelf \
             libssl-dev \
-            libgtk-3-dev
+            libgtk-3-dev \
+            nftables \
+            iproute2
       - uses: Swatinem/rust-cache@v2
       - name: Helper binary (the app crate expects it as a sidecar at build time)
         run: |
@@ -61,24 +65,136 @@ jobs:
       - run: cargo check --workspace --locked
       - run: cargo clippy --workspace --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - name: Linux build script syntax
-        run: bash -n app/build-linux.sh
+      # The real helper and nftables against a fake internet, in network namespaces of their own.
+      - name: Kill switch, live
+        run: sudo python3 app/linux-kit/killswitch-netns-test.py target/debug/veil-helper
+      - name: Script syntax
+        run: |
+          bash -n app/build-linux.sh && bash -n app/build-windows.sh
+          sh -n install.sh && sh -n app/src-tauri/linux/prerm.sh
+
+  # Unsigned test packages of the branch, to download from the run. Not a release.
+  linux-packages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: System dependencies (Tauri / WebKitGTK)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
+            patchelf libssl-dev libgtk-3-dev squashfs-tools
+      - uses: Swatinem/rust-cache@v2
+      - name: tauri-cli
+        run: |
+          cargo install tauri-cli --version =2.12.4 --locked --root "$RUNNER_TEMP/tauri-cli"
+          echo "$RUNNER_TEMP/tauri-cli/bin" >> "$GITHUB_PATH"
+      - run: bash app/build-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/linux/*
+          if-no-files-found: error
+      # The helper of these packages with a small VPN server and real traffic: leaks, loops, lost packets, memory.
+      - name: Tunnel, live
+        run: sudo python3 -u app/linux-kit/tunnel-netns-test.py target/release/veil-helper --soak 1
 
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --locked -p veil-proto -p veil-config -p veil-engine -p veil-sysproxy -p veil-cli
-      # The Windows app itself, which the release builds: it needs the helper sidecar first.
-      - name: Windows app (helper sidecar, then veil-app)
+      - name: Helper binary (the app crate expects it as a sidecar at build time)
         shell: bash
         run: |
           set -euo pipefail
           cargo build --locked -p veil-helper
           mkdir -p app/src-tauri/binaries
           cp target/debug/veil-helper.exe app/src-tauri/binaries/veil-helper-x86_64-pc-windows-msvc.exe
-          cargo check --locked -p veil-app
+      - run: cargo check --workspace --locked
+      - run: cargo clippy --locked --all-targets -p veil-helper -p veil-sysproxy -- -D warnings
+      # Not veil-app: a Tauri test program lacks the manifest that Windows needs to start it.
+      - run: cargo test --locked -p veil-helper -p veil-config -p veil-sysproxy
+      # On the real Windows Filtering Platform; nothing is blocked by it.
+      - run: cargo test --locked -p veil-helper -- --ignored live_
+      - name: PowerShell syntax
+        shell: powershell
+        run: |
+          $bad = 0
+          foreach ($f in @('install.ps1') + @(Get-ChildItem app\windows-kit\*.ps1 | ForEach-Object FullName)) {
+            $errors = $null
+            [void][Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errors)
+            foreach ($e in $errors) { $bad++; Write-Host "::error::${f}:$($e.Extent.StartLineNumber): $($e.Message)" }
+          }
+          exit $bad
+
+  # The Windows packages as the release builds them; then the installer, the helper service and its kill switch
+  # on this machine. The test cuts the runner's network several times for some seconds.
+  windows-live:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: tauri-cli
+        shell: bash
+        run: |
+          cargo install tauri-cli --version =2.12.4 --locked --root "$RUNNER_TEMP/tauri-cli"
+          echo "$RUNNER_TEMP/tauri-cli/bin" >> "$GITHUB_PATH"
+      - name: Build the packages
+        shell: bash
+        run: bash app/build-windows.sh
+      # Before the test, which cuts this machine off the network.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: dist/windows-release/*
+          if-no-files-found: error
+      - name: Install
+        shell: powershell
+        run: |
+          $p = Start-Process -FilePath dist\windows-release\Veil-windows-x64-setup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "the installer ended with code $($p.ExitCode)" }
+          foreach ($f in 'Veil.exe', 'veil-helper.exe', 'wintun.dll', 'veil-rescue.ps1', 'killswitch-test.ps1') {
+            if (-not (Test-Path "C:\Program Files\Veil\$f")) { throw "$f was not installed" }
+          }
+      - name: Kill switch, live
+        shell: powershell
+        timeout-minutes: 15
+        env:
+          VEIL_REPORT_DIR: ${{ github.workspace }}
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Veil\killswitch-test.ps1" -Keep -BuildMachine
+          exit $LASTEXITCODE
+      - name: Helper log
+        if: always()
+        shell: powershell
+        run: Get-Content C:\ProgramData\Veil\helper\helper.log -Tail 200 -ErrorAction SilentlyContinue
+      # With the service still installed: the uninstaller removes it, the filters and the files.
+      - name: Uninstall
+        shell: powershell
+        run: |
+          Start-Process -FilePath 'C:\Program Files\Veil\uninstall.exe' -ArgumentList '/S' -Wait
+          for ($i = 0; $i -lt 60 -and (Test-Path 'C:\Program Files\Veil\Veil.exe'); $i++) { Start-Sleep 1 }
+          if (Get-Service dev.veil.helper -ErrorAction SilentlyContinue) { throw 'the helper service is still installed' }
+          if (Test-Path 'C:\Program Files\Veil\Veil.exe') { throw 'Veil.exe is still installed' }
+          netsh wfp show filters file=filters.xml | Out-Null
+          if (Select-String -Path filters.xml -Pattern '<name>veil:' -Quiet) { throw 'kill switch filters are left' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-live-report
+          path: killswitch-report.txt
+          if-no-files-found: warn
 
   licenses:
     runs-on: ubuntu-latest

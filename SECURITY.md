@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Please do **not** open a public issue. Use GitHub's private reporting: the **Security** tab →
-**Report a vulnerability**. Include the Veil version, macOS version and steps to reproduce.
+**Report a vulnerability**. Include the Veil version, the system and its version, and steps to reproduce.
 This is a small hobby-scale project: there is no bug bounty and no guaranteed response time.
 
 Supported: the latest release only (1.0.0-beta.x, macOS on Apple Silicon). The Windows build is experimental.
@@ -38,13 +38,66 @@ TUN mode installs `dev.veil.helper`, a launchd daemon that runs as root and keep
    `networksetup -setdnsservers <service> Empty`.
 5. **`veil-cli run --tun` with `sudo`** (debug CLI) makes root read and write files in your user data
    directory. Do not use it on multi-user machines. Use the app instead.
-6. **Standby (kill switch) only holds while the app and the helper run.** It lives in the helper's
-   memory. If Veil quits or crashes, the helper notices that the app is gone and removes the
-   tunnel, and traffic goes out directly again; if the helper itself dies, launchd restarts it
-   without a tunnel. Standby is not saved: Veil started again is plainly disconnected. It is a
-   convenience against accidental leaks, not a firewall.
+6. **The kill switch is a convenience against accidental leaks, not a firewall.** It is pf rules in
+   the anchor `dev.veil`, held by the helper. It has three states:
+   - **Session:** the tunnel is running. Traffic goes through the tunnel; only the helper's own
+     traffic (`user 0`) goes direct.
+   - **Held:** after Quit or tunnel loss, with no tunnel. Only the helper's DNS (port 53) and, if
+     **Direct updates** is on, the GitHub download hosts pass, so hostnames can resolve.
+   - **Boot:** only if **Block after reboot** is on. From boot until Veil starts, the block uses a
+     cache of server IPs and no DNS.
+
+   Loopback, DHCP, the local network (10/8, 172.16/12, 192.168/16, 169.254/16, link-local and
+   multicast IPv4/IPv6) and AirDrop (`awdl0`) pass in every state, and so do the configured server
+   endpoints. **Keep block on quit** keeps the block after Quit; without it, Quit lifts the block.
+   If the cache is missing or unreadable at boot, the whole network is blocked (except the local
+   network and DHCP) until Veil starts, and Veil itself is blocked too. Rescue:
+   `sudo pfctl -a dev.veil -F all`.
 7. **Local proxy port without authentication.** In Proxy mode and in the helper, the local
    SOCKS/HTTP port listens on `127.0.0.1` and any local user can use it.
+
+### The kill switch (pf)
+
+- **Root processes can reach the network directly** while a session runs (pf `user 0`). A root
+  process other than Veil's helper can leave the machine.
+- **Stop over the helper socket has no caller signature check** without a Developer ID (see item 1).
+- **Boot block window:** at start there is a short window before the kill switch applies at the
+  helper level and before the cache loads.
+- **Boot IP refresh is not implemented:** the cached server IPs are not refreshed in the background yet.
+- **pf behaviour is not yet verified on macOS in every case.**
+
+### The kill switch on Linux and Windows
+
+The states and what passes in each are those of macOS (item 6). What differs:
+
+- **Linux (nftables):** one table, `inet veil`. While a session runs, root processes can leave directly, as with
+  pf. Another program that flushes the whole ruleset (`nft flush ruleset`, a restart of `nftables.service`) opens
+  the network until the helper's check restores the table, at most 5 seconds. "Block after reboot" is a systemd
+  unit that runs before the network is set up; networking inside the initramfs is not covered. Rescue: see the
+  README. Checked in network namespaces with the real helper (`app/linux-kit/killswitch-netns-test.py`), IPv4 only.
+- **Windows (Windows Filtering Platform):** filters in Veil's own sublayer of the highest weight. Only the
+  installed helper, run by its own service, may leave directly: Windows' own services are blocked like any other
+  program. While a tunnel runs, DNS outside it is blocked, the router's included. "Block after reboot" is a
+  persistent copy that Windows restores before any program runs, plus a boot-time copy for the moments before that.
+  - An administrator can remove the filters. The helper checks every 5 seconds and puts them back.
+  - Traffic that the machine forwards (WSL2, Hyper-V behind NAT, the mobile hotspot) is filtered too. Virtual
+    machines **bridged** to the network adapter do not pass Windows' network stack and are not blocked.
+  - Windows' "fast startup" keeps the filters as they were at "Shut down". Ending the session with "Block after
+    reboot" on therefore leaves the block in place. If Veil was quit before (block lifted), "Shut down" and power on
+    leave it lifted; "Restart" always blocks.
+  - None of this has been tested on a user's Windows yet.
+- **Names while held (all systems):** the local network is always open, so a program can still ask a DNS server on
+  the router for names while the block is held or before Veil starts. The connections are blocked; the names are not.
+- **100.64.0.0/10** (Tailscale and carrier NAT) is not part of the local network: the kill switch blocks it.
+
+### The Windows helper service
+
+- It runs as LocalSystem and answers only the user who installed it (and SYSTEM) on a named pipe, at medium
+  integrity or above. Like the socket on macOS and Linux, it does not check which program is asking (item 1).
+- Its files are copied from Veil's folder with one administrator prompt. The installer refuses a folder whose owner
+  or access list lets ordinary users change files there, so it accepts `C:\Program Files\Veil` and not a portable copy.
+- The packages have no Windows (Authenticode) signature: SmartScreen warns, and the prompt shows an unknown
+  publisher. Compare `SHA256SUMS-windows` first.
 
 ### Your data
 
@@ -58,11 +111,24 @@ TUN mode installs `dev.veil.helper`, a launchd daemon that runs as root and keep
 Release builds are ad-hoc signed and **not notarized**. Check `SHA256SUMS` from the release or
 build from source.
 
-### In-app updates (macOS)
+### In-app updates
+
+Written for macOS; Windows and Linux follow the same rules with their own package (the installer, the `.deb`, the
+AppImage), each signed for its version and listed in the same `latest.json`. On Windows the installer asks for
+administrator permission and ends Veil itself. A `.deb` is installed by root from root's own copy, after a check that
+it is the file whose signature was verified; missing dependencies are not downloaded. An AppImage is replaced with
+the user's own rights. The portable Windows zip and builds from source make no update requests.
 
 - **Where from:** only `https://github.com/orioshavfx/Veil/releases/latest/download/latest.json`
   (HTTPS, compiled into the app), and the `Veil.app.tar.gz` it names. GitHub's "latest release"
   is the trust root for *which* version is offered; the signature decides *whether* it is installed.
+  **Direct updates** (Settings, off by default) lets the TUN helper, as root, fetch the package
+  itself from `github.com`, `release-assets.githubusercontent.com` and
+  `objects.githubusercontent.com` only, over TCP 443 to the resolved IPs of those hosts. The app
+  still verifies the signature. The update check still goes through the VPN in this version;
+  `latest.json` is not yet fetched directly.
+- **Release channel:** only signed releases, only from github.com, no telemetry, and nothing is
+  downloaded automatically during install.
 - **Signature:** every update package is signed with minisign (Tauri's updater format) by a key
   that only the project owner has (on their own Mac and as a GitHub Actions secret; never in the
   repository). The public key is compiled into the app (`UPDATER_PUBKEY` in

@@ -2,7 +2,10 @@
 
 mod autostart;
 mod core;
+mod plan;
 mod popover;
+#[cfg(target_os = "linux")]
+mod single_instance;
 mod updater;
 
 use std::time::Duration;
@@ -132,7 +135,7 @@ async fn disconnect(app: AppHandle, core: CoreState<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// Kill switch (macOS TUN): "Disconnect" leaves the tunnel on standby, blocking VPN traffic.
+/// Kill switch (TUN mode): "Disconnect" leaves the tunnel on standby, blocking VPN traffic.
 #[tauri::command]
 async fn set_kill_switch(app: AppHandle, core: CoreState<'_>, enabled: bool) -> Result<(), String> {
     let r = core.lock().await.set_kill_switch(enabled).await.map_err(msg);
@@ -150,6 +153,62 @@ async fn set_auto_connect(core: CoreState<'_>, enabled: bool) -> Result<(), Stri
 #[tauri::command]
 async fn set_launch_at_login(core: CoreState<'_>, enabled: bool) -> Result<(), String> {
     core.lock().await.set_launch_at_login(enabled).map_err(msg)
+}
+
+/// Settings → Kill switch: quitting keeps the block instead of lifting it.
+#[tauri::command]
+async fn set_keep_block_on_quit(core: CoreState<'_>, enabled: bool) -> Result<(), String> {
+    core.lock().await.set_keep_block_on_quit(enabled).map_err(msg)
+}
+
+/// Settings → General: hide the Dock icon (macOS). Stored first, then applied to the running app.
+#[tauri::command]
+async fn set_hide_dock_icon(app: AppHandle, core: CoreState<'_>, enabled: bool) -> Result<(), String> {
+    core.lock().await.set_hide_dock_icon(enabled).map_err(msg)?;
+    apply_dock_icon(&app, enabled);
+    Ok(())
+}
+
+/// Accessory: no Dock icon and no Cmd-Tab entry, the app lives in the menu bar.
+/// Regular: the normal app. Only macOS has this; elsewhere it does nothing.
+#[cfg(target_os = "macos")]
+fn apply_dock_icon(app: &AppHandle, hide: bool) {
+    let policy = if hide { tauri::ActivationPolicy::Accessory } else { tauri::ActivationPolicy::Regular };
+    if let Err(e) = app.set_activation_policy(policy) {
+        tracing::warn!("dock icon: {e}");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_dock_icon(_app: &AppHandle, _hide: bool) {}
+
+/// Settings → Kill switch: the boot block (the helper arms or disarms it; it may ask for the
+/// administrator password the first time).
+#[tauri::command]
+async fn set_block_after_reboot(core: CoreState<'_>, enabled: bool) -> Result<(), String> {
+    core.lock().await.set_block_after_reboot(enabled).await.map_err(msg)
+}
+
+/// Settings → Updates: the helper downloads updates from GitHub directly (see `updater`).
+#[tauri::command]
+async fn set_updates_direct(core: CoreState<'_>, enabled: bool) -> Result<(), String> {
+    core.lock().await.set_updates_direct(enabled).await.map_err(msg)
+}
+
+/// The kill switch is on but no session holds the block: tries to establish it again (a Start on
+/// standby). A failure stays in the core's last error; nothing is lifted here.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+async fn retry_block(handle: &AppHandle) {
+    {
+        let core = handle.state::<Mutex<Core>>();
+        let mut c = core.lock().await;
+        if !c.block_missing() {
+            return;
+        }
+        c.start_in_standby().await;
+    }
+    update_tray(handle).await;
+    let _ = tauri::Emitter::emit(handle, "state-changed", ());
 }
 
 /// Right after the app starts: connect (setting "Connect when Veil opens"), or, with the kill
@@ -258,7 +317,9 @@ async fn update_tray(app: &AppHandle) {
     let core = app.state::<Mutex<Core>>();
     let info = core.lock().await.tray_info();
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let tip = if info.connected {
+        let tip = if info.connected && info.stalled {
+            format!("Veil — Connected, server not responding: {}", info.server_name)
+        } else if info.connected {
             format!("Veil — Connected: {}", info.server_name)
         } else if info.standby {
             "Veil — Standby: VPN traffic blocked".into()
@@ -291,7 +352,9 @@ fn clip(s: &str, max: usize) -> String {
 const MENU_MAX_SERVERS: usize = 20;
 
 fn tray_menu(app: &AppHandle, info: &TrayInfo) -> tauri::Result<Menu<tauri::Wry>> {
-    let status = if info.connected {
+    let status = if info.connected && info.stalled {
+        format!("Server not responding · {}", clip(&info.server_name, 40))
+    } else if info.connected {
         format!("Connected · {}", clip(&info.server_name, 40))
     } else if info.standby {
         "Standby · VPN traffic blocked".to_string()
@@ -317,6 +380,12 @@ fn tray_menu(app: &AppHandle, info: &TrayInfo) -> tauri::Result<Menu<tauri::Wry>
         .unwrap_or(info.preset.as_str());
     let preset = MenuItem::with_id(app, "info-preset", format!("Routing: {preset_label}"), false, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", if info.connected { "Disconnect" } else { "Connect" }, true, None::<&str>)?;
+    // Only while the server does not answer: connect again without a disconnect.
+    let reconnect = if info.stalled {
+        Some(MenuItem::with_id(app, "reconnect", "Reconnect", true, None::<&str>)?)
+    } else {
+        None
+    };
 
     // Server submenu.
     let mut server_items: Vec<Box<dyn IsMenuItem<tauri::Wry>>> = Vec::new();
@@ -356,30 +425,50 @@ fn tray_menu(app: &AppHandle, info: &TrayInfo) -> tauri::Result<Menu<tauri::Wry>
 
     let show = MenuItem::with_id(app, "show", "Open Veil", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Veil", true, None::<&str>)?;
-    Menu::with_items(
-        app,
-        &[
-            &header,
-            &proto,
-            &preset,
-            &PredefinedMenuItem::separator(app)?,
-            &toggle,
-            &PredefinedMenuItem::separator(app)?,
-            &servers,
-            &mode,
-            &routing,
-            &PredefinedMenuItem::separator(app)?,
-            &show,
-            &PredefinedMenuItem::separator(app)?,
-            &quit,
-        ],
-    )
+    let sep_a = PredefinedMenuItem::separator(app)?;
+    let sep_b = PredefinedMenuItem::separator(app)?;
+    let sep_c = PredefinedMenuItem::separator(app)?;
+    let sep_d = PredefinedMenuItem::separator(app)?;
+    let mut items: Vec<&dyn IsMenuItem<tauri::Wry>> = vec![&header, &proto, &preset, &sep_a];
+    if let Some(item) = &reconnect {
+        items.push(item);
+    }
+    items.push(&toggle);
+    items.push(&sep_b);
+    items.push(&servers);
+    items.push(&mode);
+    items.push(&routing);
+    items.push(&sep_c);
+    items.push(&show);
+    items.push(&sep_d);
+    items.push(&quit);
+    Menu::with_items(app, &items)
 }
 
 fn show_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.set_focus();
+    }
+}
+
+/// The end of a Linux session (or `kill`) is a signal: quit the normal way, so that the system proxy, the TUN
+/// and the kill switch are left as Quit leaves them.
+#[cfg(target_os = "linux")]
+fn quit_on_signals(app: &AppHandle) {
+    use tokio::signal::unix::{SignalKind, signal};
+    for kind in [SignalKind::terminate(), SignalKind::interrupt(), SignalKind::hangup()] {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            match signal(kind) {
+                Ok(mut s) => {
+                    s.recv().await;
+                    tracing::info!("asked to quit by a signal");
+                    app.exit(0);
+                }
+                Err(e) => tracing::warn!("cannot watch for signals: {e}"),
+            }
+        });
     }
 }
 
@@ -455,11 +544,11 @@ mod log_tests {
     }
 }
 
-/// Logoff / shutdown: restores the system proxy. Windows ends the session by terminating
-/// processes after `WM_ENDSESSION`; whether tao turns that into `RunEvent::Exit` is not
-/// something to rely on, and a leftover proxy on a dead port breaks the network until the
-/// next start. A hidden top-level window (message-only windows get no session messages)
-/// on its own thread handles the message and restores the settings synchronously.
+/// Logoff / shutdown: restores the system proxy and tells the helper what to do with the kill switch.
+/// Windows ends the session by terminating processes after `WM_ENDSESSION`; whether tao turns that
+/// into `RunEvent::Exit` is not something to rely on, and a leftover proxy on a dead port breaks the
+/// network until the next start. A hidden top-level window (message-only windows get no session
+/// messages) on its own thread handles the message and restores the settings synchronously.
 #[cfg(windows)]
 mod session_end {
     use std::path::PathBuf;
@@ -481,9 +570,14 @@ mod session_end {
             if let Some(path) = BACKUP.get() {
                 let _ = veil_sysproxy::restore(path);
             }
-            // TUN mode: the DNS (NRPT) rule would survive the reboot with nobody answering.
-            // Straight from the registry: the session is ending, there is no time for PowerShell.
-            veil_sysproxy::tun_cleanup_session_end();
+            // The kill switch: as Quit does. Windows waits a few seconds for this window; the helper
+            // finishes on its own once it has the request.
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                crate::core::tell_helper_session_ends();
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(4));
             return 0;
         }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -624,6 +718,10 @@ fn main() {
     if !single_instance::acquire(if connect_tun { Duration::from_secs(5) } else { Duration::ZERO }) {
         return;
     }
+    #[cfg(target_os = "linux")]
+    let Some(instance) = single_instance::claim(!hidden) else {
+        return;
+    };
     init_logging();
     // A panic must not leave the system pointing at a tunnel that is about to die. The hook
     // itself touches nothing (any thread, any state): it raises a flag, and the TUN reaper
@@ -672,9 +770,24 @@ fn main() {
             updater::set_check_updates,
             set_auto_connect,
             set_launch_at_login,
+            set_keep_block_on_quit,
+            set_block_after_reboot,
+            set_updates_direct,
+            set_hide_dock_icon,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(listener) = instance.0 {
+                    let app = handle.clone();
+                    single_instance::listen(listener, move || show_window(&app));
+                }
+                quit_on_signals(&handle);
+            }
+            // Applied at startup, before the tray and the window are set up (macOS).
+            let hide_dock = app.state::<Mutex<Core>>().blocking_lock().hide_dock_icon();
+            apply_dock_icon(&handle, hide_dock);
             TrayIconBuilder::with_id(TRAY_ID)
                 .icon(tray_icon(false))
                 .icon_as_template(cfg!(target_os = "macos"))
@@ -710,6 +823,20 @@ fn main() {
                                 }
                                 let relaunch = c.take_relaunch();
                                 drop(c);
+                                update_tray(&app).await;
+                                quit_for_relaunch(&app, relaunch);
+                            });
+                        }
+                        "reconnect" => {
+                            tauri::async_runtime::spawn(async move {
+                                let (r, relaunch) = {
+                                    let core = app.state::<Mutex<Core>>();
+                                    let mut c = core.lock().await;
+                                    (c.connect().await, c.take_relaunch())
+                                };
+                                if let Err(e) = r {
+                                    tracing::error!("{e:#}");
+                                }
                                 update_tray(&app).await;
                                 quit_for_relaunch(&app, relaunch);
                             });
@@ -799,15 +926,16 @@ fn main() {
                 });
             }
 
-            // Helper watch (macOS & Linux TUN): watches both standby (kill switch) and active TUN
-            // sessions. A helper that restarted or a TUN loop that died leaves either no
+            // Helper watch (macOS, Linux and Windows TUN): watches both standby (kill switch) and
+            // active TUN sessions. A helper that restarted or a TUN loop that died leaves either no
             // network or no protection; never keep showing "Connected" or "Standby".
             // The helper is queried without the core lock, and the loop ends when quitting.
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     use crate::core::{STANDBY_CHECK_EVERY, StandbyReply, StandbyVerdict, standby_check, tun_check};
+                    use crate::plan::{cached_notice, connections_failing, endpoint_cached};
                     #[derive(Clone, Copy, PartialEq, Eq)]
                     enum WatchTarget {
                         Standby(u64),
@@ -815,6 +943,9 @@ fn main() {
                     }
                     let mut watched: Option<WatchTarget> = None;
                     let mut failures = 0;
+                    // While nothing is watched, the kill switch block is tried again every this many ticks.
+                    const BLOCK_RETRY_TICKS: u32 = 5;
+                    let mut idle_ticks: u32 = 0;
                     loop {
                         tokio::time::sleep(STANDBY_CHECK_EVERY).await;
                         if EXITING.load(std::sync::atomic::Ordering::SeqCst) {
@@ -831,11 +962,27 @@ fn main() {
                             watched = target;
                             failures = 0;
                         }
-                        let Some(target) = target else { continue };
+                        let Some(target) = target else {
+                            idle_ticks = idle_ticks.wrapping_add(1);
+                            if idle_ticks.is_multiple_of(BLOCK_RETRY_TICKS) {
+                                retry_block(&handle).await;
+                            }
+                            continue;
+                        };
                         let query = tokio::task::spawn_blocking(veil_helper::status);
-                        let reply = match tokio::time::timeout(Duration::from_secs(10), query).await {
-                            Ok(Ok(Ok(s))) => StandbyReply::Status { running: s.running, standby: s.standby },
-                            _ => StandbyReply::Failed,
+                        let status = match tokio::time::timeout(Duration::from_secs(10), query).await {
+                            Ok(Ok(Ok(s))) => Some(s),
+                            _ => None,
+                        };
+                        let cached = status.as_ref().is_some_and(|s| endpoint_cached(s.endpoints_source.as_deref()));
+                        let reply = match &status {
+                            Some(s) => StandbyReply::Status {
+                                running: s.running,
+                                standby: s.standby,
+                                stalled: s.stalled,
+                                cached,
+                            },
+                            None => StandbyReply::Failed,
                         };
                         let (verdict, in_a_row) = match target {
                             WatchTarget::Standby(_) => standby_check(reply, failures),
@@ -844,6 +991,22 @@ fn main() {
                         failures = in_a_row;
                         if reply == StandbyReply::Failed {
                             tracing::warn!("TUN helper check: helper did not answer ({failures} in a row)");
+                        }
+                        // The health of a session that holds: stalled or not, the note about the address,
+                        // and an automatic reconnect when connections fail (see `Core::auto_reconnect`).
+                        if let (WatchTarget::Active(token), Some(s), StandbyVerdict::Holds) = (target, &status, verdict)
+                        {
+                            let notice = cached.then(|| cached_notice(&s.endpoints));
+                            let changed = {
+                                let core = handle.state::<Mutex<Core>>();
+                                let mut c = core.lock().await;
+                                let changed = c.note_health(token, s.stalled, notice);
+                                let reconnected = c.auto_reconnect(token, connections_failing(s.proxy_failures)).await;
+                                changed || reconnected
+                            };
+                            if changed {
+                                update_tray(&handle).await;
+                            }
                         }
                         if verdict == StandbyVerdict::Lost && !EXITING.load(std::sync::atomic::Ordering::SeqCst) {
                             let lost = match target {
@@ -882,12 +1045,18 @@ fn main() {
             }
             // The autostart entry follows the app if it was moved; then connect / standby.
             app.state::<Mutex<Core>>().blocking_lock().refresh_autostart();
+            // The helper's GitHub exception follows the setting. The helper keeps its flag across
+            // app starts, so it is sent every time, on and off (failures are logged).
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                handle.state::<Mutex<Core>>().lock().await.sync_github_direct().await;
+            });
             if !connect_tun {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(startup_connect(handle));
             }
 
-            // macOS: one quiet check for a newer release (if configured and not turned off).
+            // One quiet check for a newer release (if this copy can update itself and it is not turned off).
             updater::spawn_startup_check(app.handle());
 
             // Refresh subscriptions that are due, in the background.
@@ -930,6 +1099,9 @@ fn main() {
         RunEvent::ExitRequested { code: Some(tauri::RESTART_EXIT_CODE), .. } => {
             EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
             tracing::info!("restarting into the updated app");
+            // The new copy must find the way free.
+            #[cfg(any(windows, target_os = "linux"))]
+            single_instance::release();
         }
         RunEvent::ExitRequested { api, .. } => {
             if CLEANED_UP.load(std::sync::atomic::Ordering::SeqCst) {

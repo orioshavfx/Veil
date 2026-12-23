@@ -20,6 +20,12 @@ function clock(s) {
   return `${p(Math.floor(s / 3600))}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}`;
 }
 
+// The status line while connected; null when not connected.
+function connectedText() {
+  if (!state?.connected) return null;
+  return state.stalled ? 'Connected — server not responding' : `Connected · ${clock(seconds)}`;
+}
+
 function el(tag, cls, text) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -53,9 +59,13 @@ function render() {
   hero.classList.toggle('on', s.connected);
   hero.classList.toggle('standby', !s.connected && s.standby);
   hero.classList.toggle('busy', Boolean(busyLabel));
+  hero.classList.toggle('stalled', Boolean(s.stalled));
   // On standby the power button connects (leaves standby); it never turns the block off.
   $('power').setAttribute('aria-label', s.connected ? 'Disconnect' : 'Connect');
-  $('status').textContent = busyLabel || (s.connected ? `Connected · ${clock(seconds)}` : s.standby ? 'Standby' : 'Disconnected');
+  $('status').textContent = busyLabel || connectedText() || (s.standby ? 'Standby' : 'Disconnected');
+  $('reconnect').hidden = !s.stalled || Boolean(busyLabel);
+  $('notice').hidden = !s.notice;
+  $('notice').textContent = s.notice || '';
   $('status').title = !s.connected && s.standby ? 'VPN traffic is blocked until you connect. Quit Veil to restore normal internet.' : '';
   $('server').textContent = s.server_name || 'No server selected';
   const cur = s.current;
@@ -117,6 +127,9 @@ $('power').onclick = () => {
   action(on ? 'Disconnecting…' : 'Connecting…', () => invoke(on ? 'disconnect' : 'connect'));
 };
 
+// The server does not answer: connect again through the running tunnel (the backend reconnects).
+$('reconnect').onclick = () => action('Reconnecting…', () => invoke('connect'));
+
 $('open').onclick = () => invoke('open_main_window');
 $('quit').onclick = () => invoke('quit_app');
 
@@ -152,7 +165,7 @@ async function traffic() {
     if (!t.connected) { reload(); return; }
     last = t;
     seconds = t.seconds;
-    if (busyLabel === null) $('status').textContent = `Connected · ${clock(seconds)}`;
+    if (busyLabel === null) $('status').textContent = connectedText();
   } catch {
     last = null;
   } finally {

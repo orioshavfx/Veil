@@ -1,0 +1,24 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "mainBinaryName": "Veil",
+  "bundle": {
+    "targets": [
+      "nsis"
+    ],
+    "resources": {
+      "resources/wintun.dll": "wintun.dll",
+      "../windows-kit/veil-rescue.ps1": "veil-rescue.ps1",
+      "../windows-kit/killswitch-test.ps1": "killswitch-test.ps1"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "skip"
+      },
+      "nsis": {
+        "installMode": "perMachine",
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "windows/hooks.nsh"
+      }
+    }
+  }
+}

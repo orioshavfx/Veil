@@ -1,5 +1,5 @@
 use crate::{
-    IpStackError, PacketReceiver, PacketSender, TTL,
+    IpStackError, PacketReceiver, PacketSender, SessionGuard, TTL,
     packet::{IpHeader, NetworkPacket, TransportHeader},
 };
 use etherparse::{IpNumber, Ipv4Header, Ipv6FlowLabel, Ipv6Header, UdpHeader};
@@ -47,7 +47,7 @@ pub struct IpStackUdpStream {
     timeout: Pin<Box<Sleep>>,
     timeout_interval: Duration,
     mtu: u16,
-    destroy_messenger: Option<::tokio::sync::oneshot::Sender<()>>,
+    _session: Option<SessionGuard>,
 }
 
 impl IpStackUdpStream {
@@ -58,7 +58,7 @@ impl IpStackUdpStream {
         up_pkt_sender: PacketSender,
         mtu: u16,
         timeout_interval: Duration,
-        destroy_messenger: Option<::tokio::sync::oneshot::Sender<()>>,
+        session: Option<SessionGuard>,
     ) -> Self {
         let (stream_sender, stream_receiver) = mpsc::unbounded_channel::<NetworkPacket>();
         let deadline = tokio::time::Instant::now() + timeout_interval;
@@ -72,7 +72,7 @@ impl IpStackUdpStream {
             timeout: Box::pin(tokio::time::sleep_until(deadline)),
             timeout_interval,
             mtu,
-            destroy_messenger,
+            _session: session,
         }
     }
 
@@ -209,14 +209,6 @@ impl AsyncWrite for IpStackUdpStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         std::task::Poll::Ready(Ok(()))
-    }
-}
-
-impl Drop for IpStackUdpStream {
-    fn drop(&mut self) {
-        if let Some(messenger) = self.destroy_messenger.take() {
-            let _ = messenger.send(());
-        }
     }
 }
 

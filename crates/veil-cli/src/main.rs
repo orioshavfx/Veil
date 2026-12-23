@@ -340,6 +340,7 @@ async fn main() -> Result<()> {
                 routing,
                 geo_dir: store.dir().to_path_buf(),
                 tun: tun.then(|| TunOptions { mtu: 1500, dns_backup: dns_backup(&store), routes: veil_engine::tun::TunRoutes::All }),
+                endpoints: None,
             })
             .await?;
             if tun {

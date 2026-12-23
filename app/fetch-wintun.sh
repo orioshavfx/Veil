@@ -1,6 +1,6 @@
 #!/bin/bash
 # Downloads the Wintun driver DLL (amd64) into app/src-tauri/resources/wintun.dll.
-# Veil's Windows TUN mode loads it from the folder of Veil.exe; build-windows.sh copies it there.
+# Veil's helper loads it from its own folder; build-windows.sh puts it into the installer and the zip.
 set -euo pipefail
 
 URL="https://www.wintun.net/builds/wintun-0.14.1.zip"
@@ -21,11 +21,21 @@ else
   actual="$(sha256sum "$work/wintun.zip" | cut -d' ' -f1)"
 fi
 echo "sha256 of the archive: $actual"
+# The DLL is loaded by the helper service, which runs as SYSTEM: only the known archive will do.
 if [ "$actual" != "$EXPECTED" ]; then
-  echo "warning: sha256 differs from the expected $EXPECTED" >&2
+  echo "error: sha256 differs from the expected $EXPECTED" >&2
+  exit 1
 fi
 
-unzip -q -o "$work/wintun.zip" "wintun/bin/amd64/wintun.dll" -d "$work/x" || { echo "wintun.dll not found in the archive" >&2; exit 1; }
+DLL="wintun/bin/amd64/wintun.dll"
+# Git Bash does not always ship unzip; Python can read the archive as well.
+if command -v unzip >/dev/null 2>&1; then
+  unzip -q -o "$work/wintun.zip" "$DLL" -d "$work/x" || { echo "wintun.dll not found in the archive" >&2; exit 1; }
+else
+  PY="$(command -v python3 || command -v python)" || { echo "need unzip or python to unpack wintun" >&2; exit 1; }
+  "$PY" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract(sys.argv[2], sys.argv[3])' \
+    "$work/wintun.zip" "$DLL" "$work/x" || { echo "wintun.dll not found in the archive" >&2; exit 1; }
+fi
 # A broken download must not replace a working file.
 if [ "$(wc -c < "$work/x/wintun/bin/amd64/wintun.dll")" -lt 10000 ]; then
   echo "wintun.dll looks too small" >&2

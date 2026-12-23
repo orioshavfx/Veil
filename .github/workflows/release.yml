@@ -7,10 +7,12 @@ name: Release (macOS, Linux & Windows)
 #   latest.json              what the app's updater reads
 #   SHA256SUMS
 # Then it asks orioshavfx/homebrew-veil to bump the cask (needs the TAP_TOKEN secret).
+# Unless macos_only is set, Linux (.deb, .AppImage, CLI) and Windows (installer, zip) are built as well;
+# the "packages" job signs what an installed Veil updates to, adds it to latest.json and attaches all of it.
 #
 # Secrets: TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD (see
 # app/tools/gen-update-key.sh), TAP_TOKEN (optional: a token allowed to run workflows in the tap).
-# The signing key and its password are given only to the "Sign the update package" step, which
+# The signing key and its password are given only to the signing step of "macos" and of "packages", which
 # runs nothing but the pinned tauri-cli installed before any project code ran; the build never
 # sees them. Nothing is published unless UPDATER_PUBKEY (app/src-tauri/src/updater.rs) is set
 # and the signature verifies with it (app/tools/update-sig-check, the plugin's own check).
@@ -26,6 +28,11 @@ on:
         description: "Release tag, v<version> of app/src-tauri/tauri.conf.json (e.g. v1.0.0-beta.1)"
         required: true
         type: string
+      macos_only:
+        description: "Build and publish the macOS release only (skip Linux and Windows)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -39,7 +46,7 @@ env:
 
 jobs:
   macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -143,14 +150,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
-        # Neither --draft nor --prerelease, also for versions like 1.0.0-beta.2: the app asks
-        # releases/latest/download/latest.json, and GitHub's "latest release" skips drafts and
-        # prereleases, so such a release would never reach the installed apps.
+        # Stable versions are "latest": the app asks releases/latest/download/latest.json, and GitHub's
+        # "latest release" skips drafts and prereleases. Alpha, beta and rc tags are prereleases and never
+        # "latest", so stable installs (releases/latest) do not see them.
         run: |
+          case "$TAG" in *-alpha.*|*-beta.*|*-rc.*) MARK="--prerelease" ;; *) MARK="--latest" ;; esac
           if ! gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release create "$TAG" \
               dist/Veil.zip dist/Veil.app.tar.gz dist/Veil.app.tar.gz.sig dist/latest.json dist/SHA256SUMS \
-              --title "Veil $TAG" --notes-file notes.md --latest --target "$GITHUB_SHA"
+              --title "Veil $TAG" --notes-file notes.md $MARK --target "$GITHUB_SHA"
           else
             gh release upload "$TAG" \
               dist/Veil.zip dist/Veil.app.tar.gz dist/Veil.app.tar.gz.sig dist/latest.json dist/SHA256SUMS \
@@ -162,6 +170,8 @@ jobs:
           TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          # A prerelease (alpha, beta, rc) must never move the Homebrew cask (stable users would get it).
+          case "$VERSION" in *-alpha.*|*-beta.*|*-rc.*) echo "prerelease: cask not bumped"; exit 0 ;; esac
           if [ -z "$TAP_TOKEN" ]; then
             echo "::warning::the TAP_TOKEN secret is not set: orioshavfx/homebrew-veil was not updated"
             exit 0
@@ -171,6 +181,7 @@ jobs:
             -f version="$VERSION" -f sha256="$SHA256"
 
   linux:
+    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -224,22 +235,8 @@ jobs:
           path: dist/linux/*
           if-no-files-found: error
 
-  attach-linux:
-    needs: [macos, linux]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: linux-dist
-          path: dist/linux
-      - name: Attach Linux packages to release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          gh release upload "$TAG" dist/linux/* --clobber -R "${GITHUB_REPOSITORY}"
-
   windows:
+    if: ${{ !inputs.macos_only }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -252,41 +249,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build Windows portable package
+      - name: tauri-cli
         shell: bash
+        working-directory: ${{ runner.temp }}
         run: |
-          set -euo pipefail
-          cargo build --locked --release -p veil-helper
-          mkdir -p app/src-tauri/binaries
-          cp target/release/veil-helper.exe app/src-tauri/binaries/veil-helper-x86_64-pc-windows-msvc.exe
-          cargo build --locked --release -p veil-app -p veil-cli
+          cargo install tauri-cli --version =2.12.4 --locked --root "$RUNNER_TEMP/tauri-cli"
+          echo "$RUNNER_TEMP/tauri-cli/bin" >> "$GITHUB_PATH"
 
-          rm -rf dist/Veil-windows dist/windows-release
-          mkdir -p dist/Veil-windows dist/windows-release
-          cp target/release/veil-app.exe dist/Veil-windows/Veil.exe
-          cp target/release/veil.exe dist/Veil-windows/veil-cli.exe
-
-          if [ ! -f app/src-tauri/resources/wintun.dll ]; then
-            bash app/fetch-wintun.sh || {
-              echo "Downloading wintun 0.14.1 directly..."
-              mkdir -p app/src-tauri/resources
-              curl -fsSL https://www.wintun.net/builds/wintun-0.14.1.zip -o wintun.zip
-              pwsh -NoProfile -Command "Expand-Archive -Path wintun.zip -DestinationPath wintun_tmp -Force"
-              cp wintun_tmp/wintun/bin/amd64/wintun.dll app/src-tauri/resources/wintun.dll
-              rm -rf wintun.zip wintun_tmp
-            }
-          fi
-          if [ -f app/src-tauri/resources/wintun.dll ]; then
-            cp app/src-tauri/resources/wintun.dll dist/Veil-windows/wintun.dll
-          else
-            echo "::warning::wintun.dll missing; Windows package will have Proxy mode only"
-          fi
-
-          cp app/windows-kit/README.txt app/windows-kit/windows-test.ps1 app/windows-kit/veil-rescue.ps1 dist/Veil-windows/
-          pwsh -NoProfile -Command "Compress-Archive -Path dist/Veil-windows -DestinationPath dist/windows-release/Veil-windows-x64.zip -Force"
-          cd dist/windows-release
-          sha256sum Veil-windows-x64.zip > SHA256SUMS-windows
-          cat SHA256SUMS-windows
+      # The installer and the portable zip. wintun.dll is accepted only with its known checksum.
+      - name: Build Windows packages
+        shell: bash
+        run: bash app/build-windows.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -295,6 +268,7 @@ jobs:
           if-no-files-found: error
 
   linux-cli:
+    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -330,10 +304,29 @@ jobs:
           path: dist/cli/*
           if-no-files-found: error
 
-  attach-windows-and-cli:
-    needs: [macos, windows, linux-cli]
+  # Signs and attaches the Linux and Windows packages to the release that the macos job has made.
+  packages:
+    if: ${{ !inputs.macos_only }}
+    needs: [macos, linux, windows, linux-cli]
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: rustup update stable && rustup default stable
+
+      # As in the macos job: an exact, locked version outside the checkout, run by its full path.
+      - name: tauri-cli
+        working-directory: ${{ runner.temp }}
+        run: cargo install tauri-cli --version =2.12.4 --locked --root "$RUNNER_TEMP/tauri-cli"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-dist
+          path: dist/linux
       - uses: actions/download-artifact@v4
         with:
           name: windows-dist
@@ -342,9 +335,67 @@ jobs:
         with:
           name: cli-dist
           path: dist/cli
-      - name: Attach Windows & Linux CLI packages to release
+
+      # What an installed Veil downloads to update itself: one file of each kind, or nothing is published.
+      - name: Update packages
+        run: |
+          one() {
+            [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "::error::expected one file, got: $*" >&2; exit 1; }
+            printf '%s\n' "$1"
+          }
+          {
+            printf 'windows-x86_64-nsis=%s\n' "$(one dist/windows/*-setup.exe)"
+            printf 'linux-x86_64-deb=%s\n' "$(one dist/linux/*.deb)"
+            printf 'linux-x86_64-appimage=%s\n' "$(one dist/linux/*.AppImage)"
+          } > update-packages.txt
+          cat update-packages.txt
+
+      - name: Sign the update packages
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::the TAURI_SIGNING_PRIVATE_KEY secret is not set: a release needs signed update packages"; exit 1
+          fi
+          while IFS='=' read -r _ file; do
+            "$RUNNER_TEMP/tauri-cli/bin/cargo-tauri" signer sign --app-version "${TAG#v}" "$file" >/dev/null
+            test -s "$file.sig"
+          done < update-packages.txt
+
+      # The check an installed Veil makes before it accepts an update.
+      - name: Verify the signatures with the app's key
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          while IFS='=' read -r _ file; do
+            cargo run --locked --quiet --manifest-path app/tools/update-sig-check/Cargo.toml -- \
+              --source app/src-tauri/src/updater.rs --file "$file" --sig "$file.sig" --version "${TAG#v}"
+          done < update-packages.txt
+
+      - name: Add the packages to latest.json
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release upload "$TAG" dist/windows/* dist/cli/* --clobber -R "${GITHUB_REPOSITORY}"
+          mkdir -p dist/release
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D dist/release -p latest.json -p SHA256SUMS
+          args=()
+          while IFS= read -r line; do args+=(--package "$line.sig"); done < update-packages.txt
+          python3 app/tools/make-latest-json.py --version "${TAG#v}" --base dist/release/latest.json \
+            "${args[@]}" --out dist/release/latest.json
+          cd dist/release
+          grep -v '  latest\.json$' SHA256SUMS > SHA256SUMS.new
+          sha256sum latest.json >> SHA256SUMS.new
+          mv SHA256SUMS.new SHA256SUMS
+          sha256sum -c SHA256SUMS --ignore-missing
+
+      # The packages first: latest.json must not name a file that is not there yet.
+      - name: Attach the packages to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release upload "$TAG" dist/linux/* dist/windows/* dist/cli/* --clobber -R "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" dist/release/latest.json dist/release/SHA256SUMS --clobber -R "$GITHUB_REPOSITORY"

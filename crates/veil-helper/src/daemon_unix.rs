@@ -1,43 +1,27 @@
-//! Root daemon that runs the engine in TUN mode on behalf of one user.
+//! Root daemon that runs the engine in TUN mode on behalf of one user (macOS and Linux): the Unix socket,
+//! the check of the client, and the files. Requests are answered in `veil_helper::daemon`.
 
 use std::ffi::{CString, OsStr};
 use std::fs::File;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::path::{Path, PathBuf};
 use std::os::unix::fs::PermissionsExt;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Mutex;
-use veil_engine::tun::TunOptions;
-use veil_engine::{Engine, EngineConfig};
-use veil_helper::{Request, Response, SOCKET_PATH, Status, VERSION};
-
-#[derive(Default)]
-struct State {
-    binary_hash: String,
-    engine: Option<Engine>,
-    watcher: Option<tokio::task::JoinHandle<()>>,
-}
-
-type Shared = Arc<Mutex<State>>;
-
-async fn stop(state: &mut State) {
-    if let Some(w) = state.watcher.take() {
-        w.abort();
-    }
-    if let Some(engine) = state.engine.take() {
-        engine.stop().await;
-    }
-}
+use veil_helper::daemon::{self, Client, ClientWatch, Daemon, Host, Shared, bundle_present};
+use veil_helper::killswitch::{self, BootPlan, Engaged, Phase};
+use veil_helper::{Request, Response, SOCKET_PATH, VERSION};
 
 fn process_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+    unsafe {
+        libc::kill(pid as i32, 0) == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
 }
 
 /// Root-only DNS backup written by the helper itself; never taken from the client.
@@ -52,7 +36,8 @@ fn home_dir_of(uid: u32) -> Option<PathBuf> {
     let mut buf = vec![0u8; 16384];
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut res: *mut libc::passwd = std::ptr::null_mut();
-    let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
+    let rc =
+        unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
     if rc != 0 || res.is_null() || pwd.pw_dir.is_null() {
         return None;
     }
@@ -67,7 +52,12 @@ fn cstring(name: &OsStr) -> std::io::Result<CString> {
 }
 
 /// `openat(2)` returning an owned `File` (also used for directories); retries on EINTR.
-fn openat_fd(dir: RawFd, name: &OsStr, flags: libc::c_int, mode: libc::mode_t) -> std::io::Result<File> {
+fn openat_fd(
+    dir: RawFd,
+    name: &OsStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> std::io::Result<File> {
     let c = cstring(name)?;
     loop {
         let fd = unsafe { libc::openat(dir, c.as_ptr(), flags, libc::c_uint::from(mode)) };
@@ -81,7 +71,8 @@ fn openat_fd(dir: RawFd, name: &OsStr, flags: libc::c_int, mode: libc::mode_t) -
     }
 }
 
-const DIR_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+const DIR_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 /// Walk an absolute, normalized path from "/" one component at a time with
 /// `openat(O_DIRECTORY|O_NOFOLLOW)`. Any symlink on the way (including the last
@@ -92,14 +83,23 @@ fn open_dir_nofollow(path: &Path) -> Result<File> {
     if !path.is_absolute() {
         bail!("{} is not an absolute path", path.display());
     }
-    let mut cur = openat_fd(libc::AT_FDCWD, OsStr::new("/"), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0)
-        .context("cannot open /")?;
+    let mut cur = openat_fd(
+        libc::AT_FDCWD,
+        OsStr::new("/"),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        0,
+    )
+    .context("cannot open /")?;
     for comp in path.components() {
         match comp {
             Component::RootDir => {}
             Component::Normal(name) => {
                 cur = openat_fd(cur.as_raw_fd(), name, DIR_FLAGS, 0).with_context(|| {
-                    format!("cannot open {} (symlink or not a directory at {:?})", path.display(), name)
+                    format!(
+                        "cannot open {} (symlink or not a directory at {:?})",
+                        path.display(),
+                        name
+                    )
                 })?;
             }
             _ => bail!("{} is not a normalized path", path.display()),
@@ -112,7 +112,9 @@ fn open_dir_nofollow(path: &Path) -> Result<File> {
 /// canonical directory owned by that client inside its home directory.
 fn check_geo_dir(dir: &Path, uid: u32) -> Result<PathBuf> {
     use std::os::unix::fs::MetadataExt;
-    let canon = dir.canonicalize().with_context(|| format!("invalid geo dir {}", dir.display()))?;
+    let canon = dir
+        .canonicalize()
+        .with_context(|| format!("invalid geo dir {}", dir.display()))?;
     if uid == 0 {
         return Ok(canon);
     }
@@ -121,7 +123,10 @@ fn check_geo_dir(dir: &Path, uid: u32) -> Result<PathBuf> {
         .context("cannot resolve client home directory")?;
     // A home of "/" (service accounts) would make the prefix check below accept any path.
     if home.parent().is_none() || !canon.starts_with(&home) {
-        bail!("geo dir {} is outside the client's home directory", canon.display());
+        bail!(
+            "geo dir {} is outside the client's home directory",
+            canon.display()
+        );
     }
     // Re-walk the canonical path without following links and fstat the descriptor.
     let fd = open_dir_nofollow(&canon)?;
@@ -135,10 +140,10 @@ fn check_geo_dir(dir: &Path, uid: u32) -> Result<PathBuf> {
 /// Create (if needed) and verify `name` inside the open directory `parent`: a real
 /// directory (never a symlink), owned by `owner`, mode 0700. All steps go through
 /// descriptors (mkdirat/openat/fstat/fchmod), nothing is looked up by path twice.
-fn private_dir_at(parent: &File, name: &OsStr, owner: u32) -> Result<File> {
+fn private_dir_at(parent: &File, name: &OsStr, owner: u32, mode: u32) -> Result<File> {
     use std::os::unix::fs::MetadataExt;
     let c = cstring(name)?;
-    if unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o700) } != 0 {
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), mode as libc::mode_t) } != 0 {
         let e = std::io::Error::last_os_error();
         if e.kind() != std::io::ErrorKind::AlreadyExists {
             return Err(e).with_context(|| format!("cannot create {name:?}"));
@@ -153,42 +158,53 @@ fn private_dir_at(parent: &File, name: &OsStr, owner: u32) -> Result<File> {
     if meta.uid() != owner {
         bail!("{name:?} has unexpected owner {}", meta.uid());
     }
-    if meta.mode() & 0o7777 != 0o700 {
-        dir.set_permissions(std::fs::Permissions::from_mode(0o700))?; // fchmod
+    if meta.mode() & 0o7777 != mode {
+        dir.set_permissions(std::fs::Permissions::from_mode(mode))?; // fchmod
     }
     Ok(dir)
 }
 
 /// `dir` must be absolute and canonical (no symlinks); its parent is walked with
 /// O_NOFOLLOW from "/" and the last component is handled relative to that descriptor.
-fn ensure_private_dir_canonical(dir: &Path, owner: u32) -> Result<File> {
+fn ensure_dir_canonical_mode(dir: &Path, owner: u32, mode: u32) -> Result<File> {
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         bail!("{} has no parent directory", dir.display());
     };
     let parent_fd = open_dir_nofollow(parent)?;
-    private_dir_at(&parent_fd, name, owner)
+    private_dir_at(&parent_fd, name, owner, mode)
 }
 
-/// Create (if needed) and verify a root-only directory: a real directory (never a
-/// symlink), owned by `owner`, mode 0700.
-fn ensure_private_dir(dir: &Path, owner: u32) -> Result<()> {
+/// Create (if needed) and verify a directory: a real directory (never a symlink), owned by
+/// `owner`, with exactly `mode`.
+fn ensure_dir_mode(dir: &Path, owner: u32, mode: u32) -> Result<()> {
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         bail!("{} has no parent directory", dir.display());
     };
     std::fs::create_dir_all(parent)?;
     // Canonicalize once, then re-walk that path without following links.
     let canon = parent.canonicalize()?.join(name);
-    ensure_private_dir_canonical(&canon, owner).map(|_| ())
+    ensure_dir_canonical_mode(&canon, owner, mode).map(|_| ())
+}
+
+/// Create (if needed) and verify a root-only directory: a real directory (never a
+/// symlink), owned by `owner`, mode 0700.
+fn ensure_private_dir(dir: &Path, owner: u32) -> Result<()> {
+    ensure_dir_mode(dir, owner, 0o700)
+}
+
+/// The helper's state directory: traversable by name, not listable (see `killswitch::STATE_DIR_MODE`).
+fn ensure_state_dir() -> Result<()> {
+    ensure_dir_mode(Path::new(DNS_BACKUP_DIR), 0, killswitch::STATE_DIR_MODE)
 }
 
 fn dns_backup_path() -> Result<PathBuf> {
-    ensure_private_dir(Path::new(DNS_BACKUP_DIR), 0)?;
+    ensure_state_dir()?;
     Ok(Path::new(DNS_BACKUP_DIR).join(DNS_BACKUP_FILE))
 }
 
 /// Root-only copy of the client's geo files; the engine reads only from here.
 fn geo_stage_dir() -> Result<PathBuf> {
-    ensure_private_dir(Path::new(DNS_BACKUP_DIR), 0)?;
+    ensure_state_dir()?;
     let dir = Path::new(DNS_BACKUP_DIR).join(GEO_STAGE_SUBDIR);
     ensure_private_dir(&dir, 0)?;
     Ok(dir)
@@ -225,7 +241,13 @@ fn renameat_in(dir: &File, from: &OsStr, to: &OsStr) -> std::io::Result<()> {
 /// The data goes to an O_EXCL temp file created in the destination directory fd, fsynced
 /// and renamed with renameat over the old one. A missing source removes any previously
 /// staged copy.
-fn copy_geo_file_canonical(src_dir: &Path, dst_dir: &Path, name: &str, client_uid: u32, max_size: u64) -> Result<()> {
+fn copy_geo_file_canonical(
+    src_dir: &Path,
+    dst_dir: &Path,
+    name: &str,
+    client_uid: u32,
+    max_size: u64,
+) -> Result<()> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -234,7 +256,12 @@ fn copy_geo_file_canonical(src_dir: &Path, dst_dir: &Path, name: &str, client_ui
     let dst_fd = open_dir_nofollow(dst_dir).context("cannot open geo staging directory")?;
     let src = src_dir.join(name);
     let dst = dst_dir.join(name);
-    let input = match openat_fd(src_fd.as_raw_fd(), OsStr::new(name), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC, 0) {
+    let input = match openat_fd(
+        src_fd.as_raw_fd(),
+        OsStr::new(name),
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        0,
+    ) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             unlinkat_if_exists(&dst_fd, OsStr::new(name))
@@ -251,7 +278,11 @@ fn copy_geo_file_canonical(src_dir: &Path, dst_dir: &Path, name: &str, client_ui
         bail!("{} is not owned by the client", src.display());
     }
     if meta.len() > max_size {
-        bail!("{} is too large ({} bytes, limit {max_size})", src.display(), meta.len());
+        bail!(
+            "{} is too large ({} bytes, limit {max_size})",
+            src.display(),
+            meta.len()
+        );
     }
 
     let tmp_name = std::ffi::OsString::from(format!(
@@ -276,7 +307,9 @@ fn copy_geo_file_canonical(src_dir: &Path, dst_dir: &Path, name: &str, client_ui
         Ok(())
     })();
     drop(out);
-    if let Err(e) = written.and_then(|()| renameat_in(&dst_fd, &tmp_name, OsStr::new(name)).map_err(Into::into)) {
+    if let Err(e) =
+        written.and_then(|()| renameat_in(&dst_fd, &tmp_name, OsStr::new(name)).map_err(Into::into))
+    {
         let _ = unlinkat_if_exists(&dst_fd, &tmp_name);
         return Err(e);
     }
@@ -285,9 +318,19 @@ fn copy_geo_file_canonical(src_dir: &Path, dst_dir: &Path, name: &str, client_ui
 
 /// Canonicalize both directories once, then do all work relative to descriptors
 /// obtained by a no-symlink walk of the canonical paths.
-fn copy_geo_file(src_dir: &Path, dst_dir: &Path, name: &str, client_uid: u32, max_size: u64) -> Result<()> {
-    let src = src_dir.canonicalize().with_context(|| format!("invalid geo source {}", src_dir.display()))?;
-    let dst = dst_dir.canonicalize().with_context(|| format!("invalid geo staging dir {}", dst_dir.display()))?;
+fn copy_geo_file(
+    src_dir: &Path,
+    dst_dir: &Path,
+    name: &str,
+    client_uid: u32,
+    max_size: u64,
+) -> Result<()> {
+    let src = src_dir
+        .canonicalize()
+        .with_context(|| format!("invalid geo source {}", src_dir.display()))?;
+    let dst = dst_dir
+        .canonicalize()
+        .with_context(|| format!("invalid geo staging dir {}", dst_dir.display()))?;
     copy_geo_file_canonical(&src, &dst, name, client_uid, max_size)
 }
 
@@ -299,118 +342,65 @@ fn copy_geo_files(src_dir: &Path, dst_dir: &Path, client_uid: u32, max_size: u64
 }
 
 /// Validate the client's geo dir and return the root-owned copy the engine may read.
-async fn stage_geo(geo_dir: PathBuf, uid: u32) -> Result<PathBuf> {
-    tokio::task::spawn_blocking(move || {
-        let src = check_geo_dir(&geo_dir, uid)?;
-        let dst = geo_stage_dir()?;
-        copy_geo_files(&src, &dst, uid, GEO_MAX_SIZE)?;
-        Ok(dst)
-    })
-    .await
-    .context("geo copy task failed")?
+fn stage_geo(geo_dir: &Path, uid: u32) -> Result<PathBuf> {
+    let src = check_geo_dir(geo_dir, uid)?;
+    let dst = geo_stage_dir()?;
+    copy_geo_files(&src, &dst, uid, GEO_MAX_SIZE)?;
+    Ok(dst)
 }
 
-async fn handle(req: Request, shared: &Shared, uid: u32, client_pid: u32) -> Response {
-    match req {
-        Request::Status => {
-            let mut s = shared.lock().await;
-            if s.engine.as_ref().is_some_and(Engine::tun_failed) {
-                tracing::error!("TUN packet loop died: stopping helper engine");
-                stop(&mut s).await;
-            }
-            let (upload, download) = s.engine.as_ref().map_or((0, 0), |e| {
-                (e.stats().upload.load(Ordering::Relaxed), e.stats().download.load(Ordering::Relaxed))
-            });
-            Response::Status(Status {
-                version: VERSION.into(),
-                binary_hash: s.binary_hash.clone(),
-                running: s.engine.is_some(),
-                upload,
-                download,
-                standby: s.engine.as_ref().is_some_and(Engine::is_standby),
-            })
+/// Where GitHub downloads land: `update/` in the state directory. Its mode is
+/// `killswitch::UPDATE_DIR_MODE` (see the comment there), and it is emptied before each download.
+const UPDATE_SUBDIR: &str = "update";
+
+/// Makes sure `update/` exists with its mode and holds nothing from an earlier download.
+fn prepare_update_dir() -> Result<PathBuf> {
+    ensure_state_dir()?;
+    let dir = Path::new(DNS_BACKUP_DIR).join(UPDATE_SUBDIR);
+    ensure_dir_mode(&dir, 0, killswitch::UPDATE_DIR_MODE)?;
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
         }
-        Request::Standby { on } => {
-            let s = shared.lock().await;
-            match s.engine.as_ref() {
-                Some(engine) => {
-                    engine.set_standby(on);
-                    Response::Ok
-                }
-                None => Response::Error { message: "not running".into() },
-            }
-        }
-        Request::Update { server, routing, geo_dir } => {
-            let geo_dir = match stage_geo(geo_dir, uid).await {
-                Ok(d) => d,
-                Err(e) => return Response::Error { message: format!("{e:#}") },
-            };
-            let s = shared.lock().await;
-            let Some(engine) = s.engine.as_ref() else {
-                return Response::Error { message: "not running".into() };
-            };
-            if let Some(routing) = routing
-                && let Err(e) = engine.set_routing(&routing, &geo_dir)
-            {
-                return Response::Error { message: format!("{e:#}") };
-            }
-            if let Some(server) = server
-                && let Err(e) = engine.set_server(*server).await
-            {
-                return Response::Error { message: format!("{e:#}") };
-            }
-            Response::Ok
-        }
-        Request::Stop => {
-            stop(&mut *shared.lock().await).await;
-            Response::Ok
-        }
-        Request::Start { server, routing, geo_dir, mixed_port, routes, standby } => {
-            let geo_dir = match stage_geo(geo_dir, uid).await {
-                Ok(d) => d,
-                Err(e) => return Response::Error { message: format!("{e:#}") },
-            };
-            let dns_backup = match dns_backup_path() {
-                Ok(p) => p,
-                Err(e) => return Response::Error { message: format!("{e:#}") },
-            };
-            let mut s = shared.lock().await;
-            stop(&mut s).await;
-            let config = EngineConfig {
-                listen: SocketAddr::from(([127, 0, 0, 1], mixed_port)),
-                server: *server,
-                routing,
-                geo_dir,
-                tun: Some(TunOptions { mtu: 1500, dns_backup, routes }),
-            };
-            match Engine::start_with_standby(config, standby).await {
-                Ok(engine) => {
-                    s.engine = Some(engine);
-                    let shared = shared.clone();
-                    s.watcher = Some(tokio::spawn(async move {
-                        loop {
-                            tokio::time::sleep(Duration::from_secs(2)).await;
-                            if !process_alive(client_pid) {
-                                tracing::info!("client {client_pid} exited, stopping TUN");
-                                break;
-                            }
-                            let dead = shared.lock().await.engine.as_ref().is_some_and(Engine::tun_failed);
-                            if dead {
-                                tracing::error!("TUN packet loop died, stopping TUN");
-                                break;
-                            }
-                        }
-                        let mut s = shared.lock().await;
-                        s.watcher = None; // this task; don't abort ourselves
-                        if let Some(engine) = s.engine.take() {
-                            engine.stop().await;
-                        }
-                    }));
-                    Response::Ok
-                }
-                Err(e) => Response::Error { message: format!("{e:#}") },
-            }
-        }
+    }
+    Ok(dir)
+}
+
+/// The Unix side of the shared request handler.
+struct UnixHost;
+
+impl Host for UnixHost {
+    fn stage_geo(&self, geo_dir: &Path, client: Client) -> Result<PathBuf> {
+        stage_geo(geo_dir, client.uid)
+    }
+
+    fn dns_backup_path(&self) -> Result<PathBuf> {
+        dns_backup_path()
+    }
+
+    fn prepare_update_dir(&self) -> Result<PathBuf> {
+        prepare_update_dir()
+    }
+
+    fn place_download(&self, part: &Path, file: &Path) -> Result<()> {
+        std::fs::set_permissions(part, std::fs::Permissions::from_mode(killswitch::UPDATE_FILE_MODE))?;
+        Ok(std::fs::rename(part, file)?)
+    }
+
+    fn watch_client(&self, client: Client) -> Result<Box<dyn ClientWatch>> {
+        Ok(Box::new(PidWatch(client.pid)))
+    }
+}
+
+/// Watches a process by its pid.
+struct PidWatch(u32);
+
+impl ClientWatch for PidWatch {
+    fn exited(&self) -> bool {
+        !process_alive(self.0)
     }
 }
 
@@ -421,7 +411,11 @@ async fn serve(mut conn: UnixStream, allowed_uid: u32, shared: Shared) -> Result
         bail!("rejected client uid {uid}");
     }
     // The watcher needs a real client pid: 0 would make kill(0, 0) succeed forever.
-    let Some(client_pid) = cred.pid().and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0) else {
+    let Some(client_pid) = cred
+        .pid()
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&p| p > 0)
+    else {
         bail!("cannot determine client pid");
     };
     let (r, mut w) = conn.split();
@@ -438,8 +432,10 @@ async fn serve(mut conn: UnixStream, allowed_uid: u32, shared: Shared) -> Result
         Err(_) => bail!("timed out reading request"),
     }
     let resp = match serde_json::from_str::<Request>(&line) {
-        Ok(req) => handle(req, &shared, uid, client_pid).await,
-        Err(e) => Response::Error { message: format!("{} {e}", veil_helper::BAD_REQUEST) },
+        Ok(req) => daemon::handle(req, &shared, Client { pid: client_pid, uid }).await,
+        Err(e) => Response::Error {
+            message: format!("{} {e}", veil_helper::BAD_REQUEST),
+        },
     };
     let mut out = serde_json::to_vec(&resp)?;
     out.push(b'\n');
@@ -447,14 +443,80 @@ async fn serve(mut conn: UnixStream, allowed_uid: u32, shared: Shared) -> Result
     Ok(())
 }
 
-#[tokio::main]
-pub async fn main() -> Result<()> {
+fn init_tracing() {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
         .with_ansi(false)
         // launchd keeps stderr in /var/log/dev.veil.helper.log.
         .with_writer(std::io::stderr)
         .init();
+}
+
+/// The helper's entry point. `--boot-block` restores the boot block before any async runtime starts
+/// (Linux runs it once at boot, before the network, from dev.veil.killswitch-boot.service). Otherwise
+/// the helper serves requests.
+pub fn main() -> Result<()> {
+    if std::env::args().any(|a| a == "--boot-block") {
+        return boot_block_main();
+    }
+    serve_main()
+}
+
+/// `--boot-block`: no runtime and no socket. Fails only when no block at all could be loaded.
+fn boot_block_main() -> Result<()> {
+    init_tracing();
+    if !killswitch::kernel_anchor().trim().is_empty() {
+        tracing::info!("kill switch rules are already in the kernel: nothing to restore");
+        return Ok(());
+    }
+    let file = killswitch::read_persist();
+    match killswitch::boot_plan("", &file, bundle_present(&file)) {
+        BootPlan::Nothing | BootPlan::Adopt(_) => Ok(()),
+        BootPlan::Forget => {
+            tracing::warn!(
+                "the app named in killswitch.json is gone: block after reboot is removed"
+            );
+            if let Err(e) = killswitch::remove_persist() {
+                tracing::error!("{e:#}");
+            }
+            Ok(())
+        }
+        BootPlan::Boot(servers) => {
+            let gateway = killswitch::current_gateway();
+            tracing::info!(
+                "block after reboot: {} saved server address(es)",
+                servers.len()
+            );
+            match load_boot(servers.clone(), gateway) {
+                Ok(()) => Ok(()),
+                // The saved servers failed to load: the full block without a server still holds (fail closed).
+                Err(e) if !servers.is_empty() => {
+                    tracing::error!(
+                        "kill switch: the saved servers failed to load ({e:#}); no server is allowed"
+                    );
+                    load_boot(Vec::new(), gateway)
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+/// Loads the Boot rules for `servers`. At boot nothing is open yet, so no states need flushing.
+fn load_boot(servers: Vec<(IpAddr, u16)>, gateway: Option<Ipv4Addr>) -> Result<()> {
+    let next = Engaged::new(Phase::Boot, servers, gateway, Vec::new());
+    let action = killswitch::state_action(None, &next.allowed());
+    match killswitch::apply(None, next, &action).error {
+        Some(e) => Err(e).context("cannot apply the boot block"),
+        None => Ok(()),
+    }
+}
+
+#[tokio::main]
+async fn serve_main() -> Result<()> {
+    init_tracing();
     let args: Vec<String> = std::env::args().collect();
     let allowed_uid: u32 = args
         .iter()
@@ -471,6 +533,8 @@ pub async fn main() -> Result<()> {
         Ok(false) => {}
         Err(e) => tracing::warn!("cannot restore leftover DNS settings: {e:#}"),
     }
+    #[cfg(target_os = "linux")]
+    veil_sysproxy::cleanup_orphan_host_routes();
 
     let _ = std::fs::remove_file(SOCKET_PATH);
     let listener = UnixListener::bind(SOCKET_PATH).context("cannot bind helper socket")?;
@@ -482,7 +546,9 @@ pub async fn main() -> Result<()> {
         .ok()
         .and_then(|p| veil_helper::file_hash(&p).ok())
         .unwrap_or_default();
-    let shared: Shared = Arc::new(Mutex::new(State { binary_hash, ..Default::default() }));
+    let shared = Daemon::new(Box::new(UnixHost), binary_hash);
+    daemon::boot_block(&shared).await;
+    tokio::spawn(daemon::watchdog(shared.clone()));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
@@ -497,7 +563,7 @@ pub async fn main() -> Result<()> {
             }
             _ = term.recv() => {
                 tracing::info!("terminating");
-                stop(&mut *shared.lock().await).await;
+                shared.shut_down().await;
                 let _ = std::fs::remove_file(SOCKET_PATH);
                 return Ok(());
             }
@@ -524,7 +590,12 @@ mod tests {
             // Retry on a name collision; any other failure (e.g. read-only home) skips the test.
             for _ in 0..5 {
                 let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let p = home.join(format!(".veil-geo-test-{}-{}-{}", std::process::id(), nanos, n));
+                let p = home.join(format!(
+                    ".veil-geo-test-{}-{}-{}",
+                    std::process::id(),
+                    nanos,
+                    n
+                ));
                 match std::fs::create_dir(&p) {
                     Ok(()) => return Some(TmpDir(p)),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -618,7 +689,10 @@ mod tests {
     }
 
     fn src_dst(tag: &str) -> (TmpDir, TmpDir) {
-        (scratch(&format!("{tag}-src")), scratch(&format!("{tag}-dst")))
+        (
+            scratch(&format!("{tag}-src")),
+            scratch(&format!("{tag}-dst")),
+        )
     }
 
     #[test]
@@ -628,7 +702,10 @@ mod tests {
         std::fs::write(src.0.join("geosite.dat"), b"site-data").unwrap();
         copy_geo_files(&src.0, &dst.0, current_uid(), 1024).unwrap();
         assert_eq!(std::fs::read(dst.0.join("geoip.dat")).unwrap(), b"ip-data");
-        assert_eq!(std::fs::read(dst.0.join("geosite.dat")).unwrap(), b"site-data");
+        assert_eq!(
+            std::fs::read(dst.0.join("geosite.dat")).unwrap(),
+            b"site-data"
+        );
         // No temp files left behind.
         assert_eq!(std::fs::read_dir(&dst.0).unwrap().count(), 2);
     }
@@ -725,10 +802,26 @@ mod tests {
         let dst = base.join("dst");
         std::fs::create_dir(&dst).unwrap();
         // Same file through the clean path works...
-        copy_geo_file_canonical(&base.join("real/geo"), &dst, "geoip.dat", current_uid(), 1024).unwrap();
+        copy_geo_file_canonical(
+            &base.join("real/geo"),
+            &dst,
+            "geoip.dat",
+            current_uid(),
+            1024,
+        )
+        .unwrap();
         std::fs::remove_file(dst.join("geoip.dat")).unwrap();
         // ...but not through a swapped-in intermediate symlink.
-        assert!(copy_geo_file_canonical(&base.join("link/geo"), &dst, "geoip.dat", current_uid(), 1024).is_err());
+        assert!(
+            copy_geo_file_canonical(
+                &base.join("link/geo"),
+                &dst,
+                "geoip.dat",
+                current_uid(),
+                1024
+            )
+            .is_err()
+        );
         assert!(!dst.join("geoip.dat").exists());
     }
 
@@ -741,9 +834,21 @@ mod tests {
         std::fs::create_dir_all(base.join("real/stage")).unwrap();
         std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
         // symlink on an intermediate component of the destination
-        assert!(copy_geo_file_canonical(&src, &base.join("link/stage"), "geoip.dat", current_uid(), 1024).is_err());
+        assert!(
+            copy_geo_file_canonical(
+                &src,
+                &base.join("link/stage"),
+                "geoip.dat",
+                current_uid(),
+                1024
+            )
+            .is_err()
+        );
         // symlink as the destination directory itself
-        assert!(copy_geo_file_canonical(&src, &base.join("link"), "geoip.dat", current_uid(), 1024).is_err());
+        assert!(
+            copy_geo_file_canonical(&src, &base.join("link"), "geoip.dat", current_uid(), 1024)
+                .is_err()
+        );
         assert!(!base.join("real/stage/geoip.dat").exists());
         assert!(!base.join("real/geoip.dat").exists());
     }
@@ -753,9 +858,9 @@ mod tests {
         let (_t, base) = canon_scratch("priv-mid");
         std::fs::create_dir_all(base.join("real")).unwrap();
         std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
-        assert!(ensure_private_dir_canonical(&base.join("link/geo"), current_uid()).is_err());
+        assert!(ensure_dir_canonical_mode(&base.join("link/geo"), current_uid(), 0o700).is_err());
         assert!(!base.join("real/geo").exists());
-        ensure_private_dir_canonical(&base.join("real/geo"), current_uid()).unwrap();
+        ensure_dir_canonical_mode(&base.join("real/geo"), current_uid(), 0o700).unwrap();
         assert!(base.join("real/geo").is_dir());
     }
 

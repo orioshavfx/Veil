@@ -6,7 +6,6 @@ pub use self::udp::IpStackUdpStream;
 pub use self::unknown::IpStackUnknownTransport;
 
 mod seqnum;
-mod tcb;
 mod tcp;
 mod udp;
 mod unknown;

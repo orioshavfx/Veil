@@ -6,7 +6,7 @@
 # (with a launcher in ~/.local/bin/veil and a desktop menu entry) elsewhere.
 # Optional environment variables:
 #   VEIL_METHOD=deb|appimage   Force a specific package format
-#   VEIL_VERSION=v1.0.0-beta.5 Install a specific release tag instead of latest
+#   VEIL_VERSION=v2.1.0-beta.1 Install a specific release tag instead of latest (also a pre-release)
 set -eu
 
 REPO="orioshavfx/Veil"
@@ -74,7 +74,7 @@ if [ -z "$METHOD" ]; then
     elif [ -n "$DEB_URL" ]; then
         METHOD="deb"
     else
-        err "no Linux packages (.deb or .AppImage) found in release $TAG. Check https://github.com/$REPO/releases"
+        err "release $TAG has no Linux packages. See https://github.com/$REPO/releases, and set VEIL_VERSION to a release that has them (a pre-release, say)"
     fi
 fi
 
@@ -99,7 +99,9 @@ trap 'rm -rf "$TMPDIR"' EXIT INT TERM
 say "Downloading Veil $TAG ($ASSET_NAME)..."
 fetch "$ASSET_URL" "$TMPDIR/$ASSET_NAME"
 
-if [ -n "$SUMS_URL" ] && need_cmd sha256sum; then
+[ -n "$SUMS_URL" ] || err "release $TAG has no SHA256SUMS-linux, so the download cannot be checked"
+need_cmd sha256sum || err "sha256sum is required to check the download"
+{
     say "Verifying SHA-256 checksum..."
     fetch "$SUMS_URL" "$TMPDIR/SHA256SUMS-linux"
     EXPECTED="$(awk -v name="$ASSET_NAME" '
@@ -114,15 +116,16 @@ if [ -n "$SUMS_URL" ] && need_cmd sha256sum; then
     [ -n "$EXPECTED" ] || err "checksum for $ASSET_NAME not found in SHA256SUMS-linux"
     ACTUAL="$(sha256sum "$TMPDIR/$ASSET_NAME" | awk '{print $1}')"
     [ "$ACTUAL" = "$EXPECTED" ] || err "checksum mismatch for $ASSET_NAME (expected $EXPECTED, got $ACTUAL)"
-fi
+}
 
 if [ "$METHOD" = "deb" ]; then
+    # To dpkg 2.1.0-beta.1 is newer than 2.1.0, so going from a pre-release to its release is a "downgrade".
     if [ "$(id -u)" -eq 0 ]; then
         apt-get update
-        apt-get install -y "$TMPDIR/$ASSET_NAME"
+        apt-get install -y --allow-downgrades "$TMPDIR/$ASSET_NAME"
     elif need_cmd sudo; then
         sudo apt-get update
-        sudo apt-get install -y "$TMPDIR/$ASSET_NAME"
+        sudo apt-get install -y --allow-downgrades "$TMPDIR/$ASSET_NAME"
     else
         err "root privileges are required to install .deb (install sudo, run as root, or use VEIL_METHOD=appimage)"
     fi
@@ -153,11 +156,12 @@ chmod 755 "$APPIMAGE_DEST"
 cat <<EOF > "$LAUNCHER"
 #!/bin/sh
 APP="$APPIMAGE_DEST"
-if [ ! -e /dev/fuse ] || [ ! -r /dev/fuse ]; then
-    exec "\$APP" --appimage-extract-and-run "\$@"
-fi
-if command -v ldconfig >/dev/null 2>&1 && ! ldconfig -p 2>/dev/null | grep -q 'libfuse\.so\.2'; then
-    exec "\$APP" --appimage-extract-and-run "\$@"
+# "Launch Veil when I log in" starts this script, not the AppImage's temporary mount.
+export VEIL_LAUNCHER="$LAUNCHER"
+# Without FUSE the AppImage unpacks itself. Set as a variable, so that a restart after an update does too.
+if [ ! -r /dev/fuse ] ||
+   { command -v ldconfig >/dev/null 2>&1 && ! ldconfig -p 2>/dev/null | grep -q 'libfuse\.so\.2'; }; then
+    export APPIMAGE_EXTRACT_AND_RUN=1
 fi
 exec "\$APP" "\$@"
 EOF
