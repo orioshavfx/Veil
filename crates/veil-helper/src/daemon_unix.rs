@@ -533,6 +533,8 @@ async fn serve_main() -> Result<()> {
         Ok(false) => {}
         Err(e) => tracing::warn!("cannot restore leftover DNS settings: {e:#}"),
     }
+    #[cfg(target_os = "linux")]
+    veil_sysproxy::cleanup_orphan_host_routes();
 
     let _ = std::fs::remove_file(SOCKET_PATH);
     let listener = UnixListener::bind(SOCKET_PATH).context("cannot bind helper socket")?;

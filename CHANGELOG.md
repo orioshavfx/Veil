@@ -7,6 +7,13 @@ a prerelease first.
 
 ### Fixed
 
+- TUN mode, all systems: the part that turns packets into connections has a new TCP implementation. Before,
+  a program was not told that a site had closed the connection and waited for good, closed connections were never
+  freed, a lost packet could stop a connection for good (with many downloads at once a third of them hung), and
+  an upload to a slow site was kept in memory whole.
+- Linux without systemd-resolved: when the system rewrote `/etc/resolv.conf` during a session (a new network),
+  names were asked past the tunnel, and disconnecting put the DNS server of the old network back.
+- Linux: a helper that crashed left the route to the VPN server behind.
 - Windows: TUN mode could take all memory and CPU: multicast and broadcast went around in a loop through the
   tunnel. They are no longer relayed.
 - Windows: TUN mode did not start when the Administrators group owned the data folder.
@@ -14,6 +21,10 @@ a prerelease first.
 
 ### Added
 
+- Linux and Windows: Tailscale works during a session with the kill switch, without a setting. Only traffic
+  between Tailscale addresses on Tailscale's adapter passes, and on Windows its service. Its DNS server stays
+  closed, so machines are reached by address, not by name. Sites behind an exit node, and Tailscale while the
+  block is held, stay closed.
 - Windows: the kill switch, with the same states as on macOS (session, held, boot), "Keep the block when Veil
   quits" and "Block after reboot". It uses the Windows Filtering Platform. "Block after reboot" holds from the
   start of Windows, before any program runs.

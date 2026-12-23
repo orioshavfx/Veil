@@ -129,7 +129,16 @@ pub enum Allow {
     RootDns,
     /// A GitHub address for root TCP/443 (Held only, and only with the GitHub setting on).
     Github(IpAddr),
+    /// Tailscale's own addresses on its device (Session only). Always part of a session, without a setting.
+    Tailscale,
 }
+
+/// Tailscale's address ranges. 100.64.0.0/10 is also used by carriers for NAT, so every rule for it is bound
+/// to a virtual device: nothing here can leave through Wi-Fi or Ethernet.
+pub const TAILSCALE_V4: &str = "100.64.0.0/10";
+pub const TAILSCALE_V6: &str = "fd7a:115c:a1e0::/48";
+/// Tailscale's DNS. It forwards questions outside the tunnel, so it stays blocked.
+pub const TAILSCALE_DNS: [&str; 2] = ["100.100.100.100", "fd7a:115c:a1e0::53"];
 
 /// The rules of one block, and the anchor as pf reported it after they were loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +172,7 @@ impl Engaged {
             Phase::Session { tun } => {
                 set.insert(Allow::Tun(tun.clone()));
                 set.insert(Allow::RootAll);
+                set.insert(Allow::Tailscale);
             }
             Phase::Held => {
                 set.insert(Allow::RootDns);
@@ -227,7 +237,7 @@ pub fn state_action(old: Option<&BTreeSet<Allow>>, new: &BTreeSet<Allow>) -> Sta
     if removed.is_empty() {
         return StateAction::Keep;
     }
-    if removed.iter().any(|a| matches!(a, Allow::Tun(_) | Allow::RootAll | Allow::RootDns)) {
+    if removed.iter().any(|a| matches!(a, Allow::Tun(_) | Allow::RootAll | Allow::RootDns | Allow::Tailscale)) {
         return StateAction::FlushAll;
     }
     let still_allowed: BTreeSet<IpAddr> = new.iter().filter_map(host_of).collect();
@@ -242,7 +252,7 @@ fn host_of(a: &Allow) -> Option<IpAddr> {
     match a {
         Allow::Endpoint(ip, _) | Allow::Github(ip) => Some(*ip),
         Allow::Gateway(gw) => Some(IpAddr::V4(*gw)),
-        Allow::Tun(_) | Allow::RootAll | Allow::RootDns => None,
+        Allow::Tun(_) | Allow::RootAll | Allow::RootDns | Allow::Tailscale => None,
     }
 }
 
@@ -693,7 +703,7 @@ mod tests {
         let e = engaged(Phase::Session { tun: "utun4".into() }, vec![(ip("203.0.113.7"), 443)]);
         assert_eq!(
             e.allowed(),
-            set(&[Allow::Endpoint(ip("203.0.113.7"), 443), Allow::Tun("utun4".into()), Allow::RootAll])
+            set(&[Allow::Endpoint(ip("203.0.113.7"), 443), Allow::Tun("utun4".into()), Allow::RootAll, Allow::Tailscale])
         );
         let held = Engaged::new(Phase::Held, vec![], None, vec![ip("140.82.112.3")]);
         assert_eq!(held.allowed(), set(&[Allow::RootDns, Allow::Github(ip("140.82.112.3"))]));

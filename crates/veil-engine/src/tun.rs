@@ -41,6 +41,10 @@ pub const DNS_ADDR: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 const TUN_ADDR6: Ipv6Addr = Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1);
 const FAKE_TTL: u32 = 300;
 const UDP_IDLE: Duration = Duration::from_secs(60);
+/// Resolvers use a new port for each question, so an answered one is hardly ever followed by another.
+const DNS_IDLE: Duration = Duration::from_secs(5);
+/// Room for one packet from the TUN. Every UDP flow keeps such a buffer for as long as it lasts.
+const PACKET: usize = 2048;
 /// Tried after the system DNS server, which may be unreachable or censor answers.
 const FALLBACK_DNS: [IpAddr; 3] = [
     IpAddr::V4(Ipv4Addr::new(77, 88, 8, 8)),
@@ -111,10 +115,14 @@ fn physical_net() -> Result<(String, Bypass, Vec<IpAddr>)> {
     Ok((phys, Bypass { if_index, dns }, sys))
 }
 
-/// System DNS servers usable directly: not loopback and not our own TUN resolver.
+/// Tailscale's resolver answers only on Tailscale's own device, never on the physical one.
+const TAILSCALE_DNS: [&str; 2] = ["100.100.100.100", "fd7a:115c:a1e0::53"];
+
+/// System DNS servers usable directly: not loopback, not our own TUN resolver, not Tailscale's.
 fn filter_system_dns(sys: Vec<IpAddr>) -> Vec<IpAddr> {
     sys.into_iter()
         .filter(|ip| !ip.is_loopback() && !FakeIp::is_fake(*ip) && *ip != IpAddr::V4(DNS_ADDR))
+        .filter(|ip| !TAILSCALE_DNS.iter().any(|t| t.parse::<IpAddr>().is_ok_and(|t| t == *ip)))
         .collect()
 }
 
@@ -419,6 +427,8 @@ impl Tun {
         if let Some(gw) = gateway {
             let _ = blocking(move || veil_sysproxy::cleanup_orphan_host_routes(gw)).await;
         }
+        #[cfg(target_os = "linux")]
+        let _ = blocking(veil_sysproxy::cleanup_orphan_host_routes).await;
 
         step("starting the adapter");
         let result = match Self::bring_up(shared, &opts, state).await {
@@ -944,7 +954,19 @@ fn spawn_net_watch(
             let name = tun_name.clone();
             let seen = blocking(move || probe_network(&name)).await.ok().flatten();
             let mut cfg = net.lock().await;
-            let Some(next) = debounce.feed(&cfg.state, seen) else { continue };
+            let Some(next) = debounce.feed(&cfg.state, seen) else {
+                // The same network, but its manager may have written its DNS servers over ours.
+                #[cfg(target_os = "linux")]
+                if debounce.candidate.is_none() && !debounce.force_refresh {
+                    let backup = dns_backup.clone();
+                    match blocking(move || veil_sysproxy::dns_keep(&[IpAddr::V4(DNS_ADDR)], &backup)).await.and_then(|r| r) {
+                        Ok(true) => tracing::info!("DNS setting was replaced: pointed at the tunnel again"),
+                        Ok(false) => {}
+                        Err(e) => tracing::warn!("re-applying DNS override: {e:#}"),
+                    }
+                }
+                continue;
+            };
             if let Err(e) = reroute(&mut cfg, next, routes, &tun_name, &dns_backup).await {
                 tracing::warn!("network changed, but following it failed (will retry): {e:#}");
                 debounce.mark_refresh();
@@ -1046,10 +1068,10 @@ async fn handle_udp(shared: &Shared, fake: &FakeIp, mut udp: IpStackUdpStream) -
     if is_group(dst.ip()) {
         return Ok(());
     }
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; PACKET];
     if dst.port() == 53 {
         loop {
-            let n = tokio::time::timeout(UDP_IDLE, udp.read(&mut buf)).await.unwrap_or(Ok(0))?;
+            let n = tokio::time::timeout(DNS_IDLE, udp.read(&mut buf)).await.unwrap_or(Ok(0))?;
             if n == 0 {
                 return Ok(());
             }
@@ -1069,17 +1091,19 @@ async fn handle_udp(shared: &Shared, fake: &FakeIp, mut udp: IpStackUdpStream) -
     let remote = *dial::resolve(&target).await?.first().unwrap();
     let sock = dial::udp_socket_for(remote.ip()).await?;
     sock.connect(remote).await?;
-    let mut rbuf = vec![0u8; 64 * 1024];
+    // Datagrams from outside can be larger. Only the part of the buffer that is used costs memory.
+    let mut rbuf = Vec::with_capacity(64 * 1024);
     loop {
+        rbuf.clear();
         tokio::select! {
             r = tokio::time::timeout(UDP_IDLE, udp.read(&mut buf)) => {
                 let n = r.unwrap_or(Ok(0))?;
                 if n == 0 { return Ok(()); }
                 sock.send(&buf[..n]).await?;
             }
-            r = sock.recv(&mut rbuf) => {
-                let n = r?;
-                udp.write_all(&rbuf[..n]).await?;
+            r = sock.recv_buf(&mut rbuf) => {
+                r?;
+                udp.write_all(&rbuf).await?;
             }
         }
     }
@@ -1255,6 +1279,8 @@ mod tests {
 
     #[test]
     fn system_dns_filtering_and_fallbacks() {
+        let ts = filter_system_dns(vec![ip("100.100.100.100"), ip("fd7a:115c:a1e0::53"), ip("100.64.0.1")]);
+        assert_eq!(ts, vec![ip("100.64.0.1")], "only Tailscale's resolver is dropped");
         let sys = filter_system_dns(vec![ip("127.0.0.1"), IpAddr::V4(DNS_ADDR), ip("198.18.0.9"), ip("192.168.1.1")]);
         assert_eq!(sys, vec![ip("192.168.1.1")]);
         assert_eq!(with_fallbacks(&sys), vec![ip("192.168.1.1"), ip("77.88.8.8"), ip("1.1.1.1"), ip("8.8.8.8")]);

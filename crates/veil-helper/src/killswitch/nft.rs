@@ -37,6 +37,18 @@ pub fn nft_script(e: &Engaged) -> String {
     render_nft(e)
 }
 
+/// The device Tailscale creates on Linux.
+const TAILSCALE_DEVICE: &str = "tailscale0";
+
+/// Always part of a session: traffic between two Tailscale addresses on Tailscale's own device, in the
+/// direction `dir` (`oif` or `iif`). Its encrypted traffic needs no rule: it goes through the TUN like
+/// everything else. An exit node stays closed, because the sites behind it are not Tailscale addresses.
+fn tailscale(dir: &str, out: &mut String) {
+    for (family, net) in [("ip", TAILSCALE_V4), ("ip6", TAILSCALE_V6)] {
+        rule(out, &format!("{dir}name \"{TAILSCALE_DEVICE}\" {family} saddr {net} {family} daddr {net} accept"));
+    }
+}
+
 /// The table for one block: the header that replaces the table, then the two chains. The phase decides
 /// which lines are present; the common part is the same in every phase.
 pub fn render_nft(e: &Engaged) -> String {
@@ -77,6 +89,11 @@ fn egress(e: &Engaged, out: &mut String) {
     match &e.phase {
         Phase::Boot => {}
         Phase::Session { tun } => {
+            // First, so that not even root's traffic gets there.
+            for (family, dns) in ["ip", "ip6"].iter().zip(TAILSCALE_DNS) {
+                rule(out, &format!("{family} daddr {dns} meta l4proto {{ tcp, udp }} th dport 53 drop"));
+            }
+            tailscale("oif", out);
             if valid_tun_name_nft(tun) {
                 rule(out, &format!("oifname \"{tun}\" accept"));
             }
@@ -108,10 +125,11 @@ fn ingress(e: &Engaged, out: &mut String) {
         out,
         "icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect } ip6 hoplimit 255 accept",
     );
-    if let Phase::Session { tun } = &e.phase
-        && valid_tun_name_nft(tun)
-    {
-        rule(out, &format!("iifname \"{tun}\" accept"));
+    if let Phase::Session { tun } = &e.phase {
+        tailscale("iif", out);
+        if valid_tun_name_nft(tun) {
+            rule(out, &format!("iifname \"{tun}\" accept"));
+        }
     }
     rule(out, &format!("counter drop comment \"veil:{}\"", e.phase.name()));
     out.push_str("\t}\n");
@@ -119,11 +137,11 @@ fn ingress(e: &Engaged, out: &mut String) {
 
 /// The VPN server endpoints in the text of a table, as nft prints them:
 /// `ip daddr A meta l4proto { tcp, udp } th dport P accept`. DHCP lines (`sport`) and root lines
-/// (`skuid`) are skipped, and unusable addresses are refused as in [`usable_endpoints`].
+/// (`skuid`) are skipped, as are lines that drop, and unusable addresses are refused as in [`usable_endpoints`].
 pub fn servers_in_table(text: &str) -> Vec<(IpAddr, u16)> {
     let mut out: Vec<(IpAddr, u16)> = Vec::new();
     for line in text.lines() {
-        if line.contains("skuid") || line.contains("sport") {
+        if line.contains("skuid") || line.contains("sport") || !line.trim_end().ends_with("accept") {
             continue;
         }
         let toks: Vec<&str> = line.split_whitespace().collect();
@@ -293,6 +311,10 @@ mod tests {
             "\t\ticmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept",
             "\t\tip daddr 203.0.113.7 meta l4proto { tcp, udp } th dport 443 accept",
             "\t\tip6 daddr 2001:db8::7 meta l4proto { tcp, udp } th dport 443 accept",
+            "\t\tip daddr 100.100.100.100 meta l4proto { tcp, udp } th dport 53 drop",
+            "\t\tip6 daddr fd7a:115c:a1e0::53 meta l4proto { tcp, udp } th dport 53 drop",
+            "\t\toifname \"tailscale0\" ip saddr 100.64.0.0/10 ip daddr 100.64.0.0/10 accept",
+            "\t\toifname \"tailscale0\" ip6 saddr fd7a:115c:a1e0::/48 ip6 daddr fd7a:115c:a1e0::/48 accept",
             "\t\toifname \"veil0\" accept",
             "\t\tmeta skuid 0 meta l4proto { tcp, udp } accept",
             "\t\tcounter drop comment \"veil:session\"",
@@ -307,6 +329,8 @@ mod tests {
             "\t\tip6 saddr fe80::/10 accept",
             "\t\tip6 daddr ff00::/8 accept",
             "\t\ticmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect } ip6 hoplimit 255 accept",
+            "\t\tiifname \"tailscale0\" ip saddr 100.64.0.0/10 ip daddr 100.64.0.0/10 accept",
+            "\t\tiifname \"tailscale0\" ip6 saddr fd7a:115c:a1e0::/48 ip6 daddr fd7a:115c:a1e0::/48 accept",
             "\t\tiifname \"veil0\" accept",
             "\t\tcounter drop comment \"veil:session\"",
             "\t}",
@@ -330,6 +354,10 @@ mod tests {
             "\t\tip6 daddr { fe80::/10, ff00::/8 } accept",
             "\t\ticmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept",
             "\t\tip daddr 203.0.113.7 meta l4proto { tcp, udp } th dport 443 accept",
+            "\t\tip daddr 100.100.100.100 meta l4proto { tcp, udp } th dport 53 drop",
+            "\t\tip6 daddr fd7a:115c:a1e0::53 meta l4proto { tcp, udp } th dport 53 drop",
+            "\t\toifname \"tailscale0\" ip saddr 100.64.0.0/10 ip daddr 100.64.0.0/10 accept",
+            "\t\toifname \"tailscale0\" ip6 saddr fd7a:115c:a1e0::/48 ip6 daddr fd7a:115c:a1e0::/48 accept",
             "\t\toifname \"veil1\" accept",
             "\t\tmeta skuid 0 meta l4proto { tcp, udp } accept",
             "\t\tcounter drop comment \"veil:session\"",
@@ -344,6 +372,8 @@ mod tests {
             "\t\tip6 saddr fe80::/10 accept",
             "\t\tip6 daddr ff00::/8 accept",
             "\t\ticmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect } ip6 hoplimit 255 accept",
+            "\t\tiifname \"tailscale0\" ip saddr 100.64.0.0/10 ip daddr 100.64.0.0/10 accept",
+            "\t\tiifname \"tailscale0\" ip6 saddr fd7a:115c:a1e0::/48 ip6 daddr fd7a:115c:a1e0::/48 accept",
             "\t\tiifname \"veil1\" accept",
             "\t\tcounter drop comment \"veil:session\"",
             "\t}",
@@ -557,8 +587,29 @@ mod tests {
         assert!(h.contains("ip daddr 140.82.112.3 meta skuid 0 tcp dport 443 accept\n"));
         for e in [boot, session] {
             let r = render_nft(e);
-            assert!(!r.contains("th dport 53"), "{r}");
+            assert!(!r.contains("th dport 53 accept"), "{r}");
             assert!(!r.contains("skuid 0 tcp dport 443"), "{r}");
+        }
+    }
+
+    #[test]
+    fn tailscale_is_allowed_in_a_session_only_on_its_device_and_without_its_dns() {
+        for e in all_phases() {
+            let r = render_nft(&e);
+            let lines: Vec<&str> = r.lines().filter(|l| l.contains("100.64.0.0/10") || l.contains("fd7a:")).collect();
+            if !matches!(e.phase, Phase::Session { .. }) {
+                assert!(lines.is_empty(), "{r}");
+                continue;
+            }
+            assert_eq!(lines.len(), 5, "{r}");
+            for l in lines.iter().filter(|l| l.ends_with("accept")) {
+                assert!(l.contains("ifname \"tailscale0\" ") && l.contains(" saddr ") && l.contains(" daddr "), "{l}");
+            }
+            // The DNS block comes before everything that could let it through.
+            let dns = r.find("ip daddr 100.100.100.100 meta l4proto { tcp, udp } th dport 53 drop").unwrap();
+            assert!(dns < r.find("100.64.0.0/10").unwrap() && dns < r.find("skuid 0").unwrap());
+            // And is never read back as a server.
+            assert_eq!(servers_in_table(&r), vec![(ip(V6), 1080)]);
         }
     }
 
@@ -575,9 +626,9 @@ mod tests {
     fn a_malicious_tun_name_renders_no_tun_lines() {
         for name in ["veil0\" accept\n\t\tpass", "tun0", "veil", "veil12345", "veil0;", "utun4"] {
             let r = render_nft(&engaged(Phase::Session { tun: name.into() }, vec![(ip(V4), 443)]));
-            // Only the loopback rules name an interface: no TUN line of any kind.
-            assert_eq!(r.matches("oifname").count(), 1, "{name}: {r}");
-            assert_eq!(r.matches("iifname").count(), 1, "{name}: {r}");
+            // Only the loopback and Tailscale rules name an interface: no TUN line of any kind.
+            assert_eq!(r.matches("oifname").count(), 3, "{name}: {r}");
+            assert_eq!(r.matches("iifname").count(), 3, "{name}: {r}");
             assert!(!r.contains("pass"), "{name}: {r}");
         }
     }
@@ -605,6 +656,10 @@ mod tests {
 		icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept
 		ip daddr 203.0.113.7 meta l4proto { tcp, udp } th dport 443 accept
 		ip6 daddr 2001:db8::7 meta l4proto { tcp, udp } th dport 443 accept
+		ip daddr 100.100.100.100 meta l4proto { tcp, udp } th dport 53 drop
+		ip6 daddr fd7a:115c:a1e0::53 meta l4proto { tcp, udp } th dport 53 drop
+		oifname "tailscale0" ip saddr 100.64.0.0/10 ip daddr 100.64.0.0/10 accept
+		oifname "tailscale0" ip6 saddr fd7a:115c:a1e0::/48 ip6 daddr fd7a:115c:a1e0::/48 accept
 		oifname "veil0" accept
 		meta skuid 0 meta l4proto { tcp, udp } accept
 		counter drop comment "veil:session"
@@ -620,6 +675,8 @@ mod tests {
 		ip6 saddr fe80::/10 accept
 		ip6 daddr ff00::/8 accept
 		icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect } ip6 hoplimit 255 accept
+		iifname "tailscale0" ip saddr 100.64.0.0/10 ip daddr 100.64.0.0/10 accept
+		iifname "tailscale0" ip6 saddr fd7a:115c:a1e0::/48 ip6 daddr fd7a:115c:a1e0::/48 accept
 		iifname "veil0" accept
 		counter drop comment "veil:session"
 	}

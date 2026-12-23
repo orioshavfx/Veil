@@ -42,6 +42,8 @@ something went wrong), windows-test.ps1 and killswitch-test.ps1 (checks). Keep t
    - "Block after reboot": Windows itself holds the block from its start, before any program runs, until Veil
      starts at login and connects. With "fast startup" (the default) Shut down does not restart Windows
      completely; Veil keeps the block in place then.
+   - Tailscale works while Veil is connected: other machines answer by address (100.x.y.z), not by name.
+     An exit node of Tailscale stays blocked.
    - Not covered: virtual machines and WSL2 that are bridged to the network adapter, and programs with
      administrator rights that change the filters themselves.
 
@@ -52,7 +54,7 @@ something went wrong), windows-test.ps1 and killswitch-test.ps1 (checks). Keep t
        "C:\Program Files\Veil\veil-helper.exe" --rescue
    Then turn the kill switch off in Veil's settings, or it blocks again when Veil starts.
 
-5. Check the kill switch (administrator PowerShell, Veil closed; cuts the internet for about two minutes)
+5. Check the kill switch (administrator PowerShell, Veil closed; cuts the internet for about three minutes)
        powershell -ExecutionPolicy Bypass -File "C:\Program Files\Veil\killswitch-test.ps1"
    It writes killswitch-report.txt to the desktop.
 

@@ -36,6 +36,12 @@ pub const MAX_FILTERS: usize = 512;
 /// The service SID of `dev.veil.helper` (`NT SERVICE\dev.veil.helper`): SHA-1 of the upper-case name.
 pub const SERVICE_SID: &str = "S-1-5-80-4260068100-607148790-3996666359-3980698332-181136715";
 
+/// Tailscale's address ranges (the constants of [`TAILSCALE_V4`] and [`TAILSCALE_V6`] as addresses).
+const TAILNET_V4: (Ipv4Addr, u8) = (Ipv4Addr::new(100, 64, 0, 0), 10);
+const TAILNET_V6: (std::net::Ipv6Addr, u8) = (std::net::Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48);
+/// Who may be Tailscale's service: the system account.
+pub const TAILSCALED_SDDL: &str = "O:SYG:SYD:(A;;CC;;;SY)";
+
 pub const NAME_OFF: &str = "veil:off";
 const NAME_SERVER: &str = "veil:server";
 const NAME_DNS_GUARD: &str = "veil:dns-guard";
@@ -123,6 +129,10 @@ pub enum Cond {
     Tun(u64),
     /// The helper itself: its installed executable, run by its own service (see [`SERVICE_SID`]).
     Engine,
+    /// A virtual adapter, such as Tailscale's: never Wi-Fi or Ethernet.
+    VirtualAdapter,
+    /// Tailscale's service: its installed executable, run by the system account.
+    Tailscaled,
 }
 
 impl Cond {
@@ -137,6 +147,8 @@ impl Cond {
             Cond::IcmpType(t) => format!("icmp={t}"),
             Cond::Tun(luid) => format!("tun={luid}"),
             Cond::Engine => "engine".into(),
+            Cond::VirtualAdapter => "virtual".into(),
+            Cond::Tailscaled => "tailscaled".into(),
         }
     }
 }
@@ -272,6 +284,27 @@ fn block_all(weight: u8, name: &str) -> impl Iterator<Item = FilterSpec> {
     LAYERS.iter().map(move |l| FilterSpec::new(*l, weight, Action::Block, name, Vec::new()))
 }
 
+/// Always part of a session: traffic between two Tailscale addresses on a virtual adapter, both ways. Below
+/// the DNS block, so Tailscale's resolver stays closed. An exit node stays closed too: the sites behind it are
+/// not Tailscale addresses.
+fn tailscale() -> Vec<FilterSpec> {
+    let v4 = (IpAddr::V4(TAILNET_V4.0), TAILNET_V4.1);
+    let v6 = (IpAddr::V6(TAILNET_V6.0), TAILNET_V6.1);
+    [(Layer::ConnectV4, v4), (Layer::AcceptV4, v4), (Layer::ConnectV6, v6), (Layer::AcceptV6, v6)]
+        .into_iter()
+        .map(|(layer, (ip, prefix))| {
+            let conds = vec![Cond::Local(ip, prefix), Cond::Remote(ip, prefix), Cond::VirtualAdapter];
+            permit(layer, "veil:tailscale", conds)
+        })
+        .collect()
+}
+
+/// Where Tailscale is installed: the encrypted traffic of its service. On Windows the service binds it to the
+/// physical adapter by itself, past every VPN, so without this Tailscale is offline during a session.
+pub fn render_tailscaled() -> Vec<FilterSpec> {
+    CONNECT.iter().map(|l| permit(*l, "veil:tailscaled", vec![Cond::Tailscaled])).collect()
+}
+
 /// The filters of one block. `tun_luid` is the TUN adapter's LUID; without it (or with a TUN name other than
 /// [`TUN_ALIAS`]) a Session gets no TUN permits at all.
 pub fn render_wfp(e: &Engaged, tun_luid: Option<u64>) -> Vec<FilterSpec> {
@@ -289,6 +322,7 @@ pub fn render_wfp(e: &Engaged, tun_luid: Option<u64>) -> Vec<FilterSpec> {
                 out.extend(LAYERS.iter().map(|l| always(*l, "veil:tun", vec![Cond::Tun(luid)])));
             }
             out.extend(CONNECT.iter().map(|l| always(*l, "veil:engine", vec![Cond::Engine])));
+            out.extend(tailscale());
             // Windows asks the resolvers of every adapter at once. Without this the router (part of the local
             // network) would see every name.
             out.extend(CONNECT.iter().map(|l| {
@@ -429,6 +463,8 @@ mod sys {
 
     /// How long a transaction waits for another program's. The default is much longer.
     const TXN_WAIT_MS: u32 = 15_000;
+    /// The interface type of Wintun adapters (IF_TYPE_PROP_VIRTUAL). No network card has it.
+    const VIRTUAL_ADAPTER: u32 = 53;
 
     fn guid(v: u128) -> GUID {
         GUID::from_u128(v)
@@ -589,23 +625,23 @@ mod sys {
             if specs.len() > MAX_FILTERS {
                 bail!("too many filters ({})", specs.len());
             }
-            let engine = if specs.iter().any(|s| s.conds.contains(&Cond::Engine)) {
-                Some(EngineIdentity::current()?)
-            } else {
-                None
+            let uses = |cond: Cond| specs.iter().any(|s| s.conds.contains(&cond));
+            let programs = Programs {
+                engine: if uses(Cond::Engine) { Some(Program::engine()?) } else { None },
+                tailscaled: if uses(Cond::Tailscaled) { Some(Program::tailscaled()?) } else { None },
             };
             let mut next = [0usize; FILTER_SETS + 1];
             for spec in specs {
                 let set = filter_set(spec);
                 let key = filter_key(set, next[set]);
                 next[set] += 1;
-                self.add_one(spec, key, engine.as_ref()).with_context(|| spec.line())?;
+                self.add_one(spec, key, &programs).with_context(|| spec.line())?;
             }
             Ok(())
         }
 
-        fn add_one(&self, spec: &FilterSpec, key: u128, engine: Option<&EngineIdentity>) -> Result<()> {
-            let built = Conditions::build(spec, engine)?;
+        fn add_one(&self, spec: &FilterSpec, key: u128, programs: &Programs) -> Result<()> {
+            let built = Conditions::build(spec, programs)?;
             let mut name = native::wide(&spec.name);
             let mut line = native::wide(&spec.line());
             let mut provider = guid(PROVIDER_KEY);
@@ -674,17 +710,38 @@ mod sys {
         }
     }
 
-    /// What [`Cond::Engine`] compares with: this executable and the service's security descriptor.
-    struct EngineIdentity {
+    /// A program that a filter names: its executable and who has to run it.
+    struct Program {
         app_id: *mut FWP_BYTE_BLOB,
         sd: native::SecurityAttributes,
     }
 
-    impl EngineIdentity {
-        fn current() -> Result<Self> {
+    /// What [`Cond::Engine`] and [`Cond::Tailscaled`] compare with.
+    #[derive(Default)]
+    struct Programs {
+        engine: Option<Program>,
+        tailscaled: Option<Program>,
+    }
+
+    /// The executable of Tailscale's service. Only administrators can write to this folder.
+    fn tailscaled_path() -> std::path::PathBuf {
+        let programs = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+        std::path::Path::new(&programs).join(r"Tailscale\tailscaled.exe")
+    }
+
+    impl Program {
+        fn engine() -> Result<Self> {
             let exe = std::env::current_exe().context("cannot find the helper's own path")?;
+            Self::new(&exe, &engine_sddl())
+        }
+
+        fn tailscaled() -> Result<Self> {
+            Self::new(&tailscaled_path(), TAILSCALED_SDDL)
+        }
+
+        fn new(exe: &std::path::Path, sddl: &str) -> Result<Self> {
             let path = native::wide(&exe.to_string_lossy());
-            let sd = native::security_from_sddl(&engine_sddl())?;
+            let sd = native::security_from_sddl(sddl)?;
             let mut app_id: *mut FWP_BYTE_BLOB = null_mut();
             check("FwpmGetAppIdFromFileName0", unsafe {
                 FwpmGetAppIdFromFileName0(path.as_ptr(), &mut app_id)
@@ -693,7 +750,7 @@ mod sys {
         }
     }
 
-    impl Drop for EngineIdentity {
+    impl Drop for Program {
         fn drop(&mut self) {
             unsafe { FwpmFreeMemory0((&raw mut self.app_id).cast::<*mut c_void>()) };
         }
@@ -712,7 +769,7 @@ mod sys {
     }
 
     impl Conditions {
-        fn build(spec: &FilterSpec, engine: Option<&EngineIdentity>) -> Result<Self> {
+        fn build(spec: &FilterSpec, programs: &Programs) -> Result<Self> {
             let mut c = Self::default();
             let forward = spec.layer.is_forward();
             for cond in &spec.conds {
@@ -743,8 +800,15 @@ mod sys {
                         c._u64s.push(value);
                         c.push(field, FWP_MATCH_EQUAL, FWP_UINT64, FWP_CONDITION_VALUE0_0 { uint64: ptr });
                     }
-                    Cond::Engine => {
-                        let id = engine.context("no engine identity")?;
+                    Cond::VirtualAdapter => c.push(
+                        FWPM_CONDITION_INTERFACE_TYPE,
+                        FWP_MATCH_EQUAL,
+                        FWP_UINT32,
+                        FWP_CONDITION_VALUE0_0 { uint32: VIRTUAL_ADAPTER },
+                    ),
+                    Cond::Engine | Cond::Tailscaled => {
+                        let of = if *cond == Cond::Engine { &programs.engine } else { &programs.tailscaled };
+                        let id = of.as_ref().context("unknown program")?;
                         c.push(
                             FWPM_CONDITION_ALE_APP_ID,
                             FWP_MATCH_EQUAL,
@@ -815,7 +879,10 @@ mod sys {
     /// Puts `next` in place in one transaction, then reads the block back as the watchdog's reference.
     /// Open connections need no flushing: WFP checks each of them again after a change of the filters.
     pub fn apply(token: Option<String>, mut next: Engaged, _action: &StateAction) -> Applied {
-        let specs = render_wfp(&next, tun_luid(&next.phase));
+        let mut specs = render_wfp(&next, tun_luid(&next.phase));
+        if matches!(next.phase, Phase::Session { .. }) && tailscaled_path().is_file() {
+            specs.extend(render_tailscaled());
+        }
         let done = (|| -> Result<String> {
             let wfp = Wfp::open(false)?;
             wfp.transaction(|w| {
@@ -911,10 +978,20 @@ mod sys {
             Err(e) if servers.is_some() => {
                 // The persistent copy alone blocks from the start of BFE, before any program runs.
                 tracing::error!("kill switch: no boot-time filters ({e:#}); arming the persistent ones only");
-                change(false)
+                change(false)?;
             }
-            r => r,
+            r => r?,
         }
+        // Read back what BFE keeps: a block after reboot that is not there must not be reported as armed.
+        let filters = Wfp::open(false)?.filters()?;
+        let count = |flag: u32| filters.iter().filter(|f| f.flags & flag != 0).count();
+        let (persistent, boot) = (count(FWPM_FILTER_FLAG_PERSISTENT), count(FWPM_FILTER_FLAG_BOOTTIME));
+        tracing::info!("kill switch: block after reboot has {persistent} persistent and {boot} boot-time filters");
+        let wanted = servers.map_or(0, |s| render_persistent(s).len() / 2);
+        if persistent != wanted {
+            bail!("{persistent} filters of the block after reboot are installed, not {wanted}");
+        }
+        Ok(())
     }
 
     /// Whether filters of "block after reboot" are installed.
@@ -1010,7 +1087,7 @@ mod sys {
             .into_iter()
             .find(|f| f.name == NAME_SERVER)
             .unwrap();
-            let c = Conditions::build(&spec, None).unwrap();
+            let c = Conditions::build(&spec, &Programs::default()).unwrap();
             assert_eq!(c.list.len(), 4);
             let fields = [
                 FWPM_CONDITION_IP_PROTOCOL,
@@ -1037,7 +1114,7 @@ mod sys {
                 "t",
                 vec![host("10.0.0.1".parse().unwrap()), Cond::Tun(7)],
             );
-            let c = Conditions::build(&spec, None).unwrap();
+            let c = Conditions::build(&spec, &Programs::default()).unwrap();
             assert!(same(&c.list[0].fieldKey, &FWPM_CONDITION_IP_DESTINATION_ADDRESS));
             assert!(same(&c.list[1].fieldKey, &FWPM_CONDITION_IP_FORWARD_INTERFACE));
             assert_eq!(unsafe { *c.list[1].conditionValue.Anonymous.uint64 }, 7);
@@ -1046,7 +1123,7 @@ mod sys {
         #[test]
         fn the_engine_needs_its_identity() {
             let spec = FilterSpec::new(Layer::ConnectV4, 1, Action::Permit, "t", vec![Cond::Engine]);
-            assert!(Conditions::build(&spec, None).is_err());
+            assert!(Conditions::build(&spec, &Programs::default()).is_err());
         }
     }
 }
@@ -1132,6 +1209,10 @@ mod tests {
             "veil:engine permit connect6 w=13 engine",
             "veil:dns block connect4 w=12 rport=53",
             "veil:dns block connect6 w=12 rport=53",
+            "veil:tailscale permit accept4 w=11 local=100.64.0.0/10 remote=100.64.0.0/10 virtual",
+            "veil:tailscale permit accept6 w=11 local=fd7a:115c:a1e0::/48 remote=fd7a:115c:a1e0::/48 virtual",
+            "veil:tailscale permit connect4 w=11 local=100.64.0.0/10 remote=100.64.0.0/10 virtual",
+            "veil:tailscale permit connect6 w=11 local=fd7a:115c:a1e0::/48 remote=fd7a:115c:a1e0::/48 virtual",
         ];
         assert_eq!(canonical(&render_wfp(&session(), Some(LUID))), expect(&[COMMON, SERVERS, &extra], "session"));
     }
@@ -1187,6 +1268,7 @@ mod tests {
             ("veil:engine-dns", false, true, false),
             ("veil:github", false, true, false),
             ("veil:probe", false, false, true),
+            ("veil:tailscale", true, false, false),
         ] {
             assert_eq!((has(&s, name), has(&h, name), has(&b, name)), (in_session, in_held, in_boot), "{name}");
         }
@@ -1202,6 +1284,19 @@ mod tests {
         for name in ["veil:tun", "veil:lo", "veil:engine"] {
             assert!(weight(name) > weight("veil:dns"), "{name}");
         }
+    }
+
+    #[test]
+    fn tailscale_keeps_to_its_addresses_and_its_dns_stays_closed() {
+        let ranges = [format!("{}/{}", TAILNET_V4.0, TAILNET_V4.1), format!("{}/{}", TAILNET_V6.0, TAILNET_V6.1)];
+        assert_eq!(ranges, [TAILSCALE_V4, TAILSCALE_V6]);
+        for f in tailscale().iter().chain(&render_tailscaled()) {
+            assert_eq!((f.action, f.lifetime), (Action::Permit, Lifetime::Static));
+            assert!(f.weight < W_DNS_BLOCK && f.weight > W_BLOCK, "{}", f.line());
+        }
+        assert!(tailscale().iter().all(|f| f.conds.contains(&Cond::VirtualAdapter) && f.conds.len() == 3));
+        assert!(render_tailscaled().iter().all(|f| f.conds == [Cond::Tailscaled]));
+        assert_eq!(render_tailscaled().iter().map(filter_set).max(), Some(1), "removed with the block");
     }
 
     #[test]

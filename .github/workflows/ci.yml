@@ -68,6 +68,9 @@ jobs:
       # The real helper and nftables against a fake internet, in network namespaces of their own.
       - name: Kill switch, live
         run: sudo python3 app/linux-kit/killswitch-netns-test.py target/debug/veil-helper
+      # The same with a small VPN server and real traffic: leaks, loops, lost packets, memory.
+      - name: Tunnel, live
+        run: sudo python3 -u app/linux-kit/tunnel-netns-test.py target/debug/veil-helper --soak 1
       - name: Script syntax
         run: |
           bash -n app/build-linux.sh && bash -n app/build-windows.sh
@@ -160,10 +163,10 @@ jobs:
         env:
           VEIL_REPORT_DIR: ${{ github.workspace }}
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Veil\killswitch-test.ps1" -Keep
+          powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Veil\killswitch-test.ps1" -Keep -PlayTailscaled
           exit $LASTEXITCODE
       - name: Helper log
-        if: failure()
+        if: always()
         shell: powershell
         run: Get-Content C:\ProgramData\Veil\helper\helper.log -Tail 200 -ErrorAction SilentlyContinue
       # With the service still installed: the uninstaller removes it, the filters and the files.

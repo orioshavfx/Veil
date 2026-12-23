@@ -3,13 +3,14 @@
 #     powershell -ExecutionPolicy Bypass -File .\killswitch-test.ps1
 #
 # Run it as administrator from the folder of an installed Veil (C:\Program Files\Veil), with Veil closed. It takes
-# about two minutes and CUTS THE INTERNET several times on the way. No VPN server is used: the tunnel stays on
+# about three minutes and CUTS THE INTERNET several times on the way. No VPN server is used: the tunnel stays on
 # standby, so this checks the block, not the traffic inside the tunnel. Whatever happens, a second process
-# removes the block after five minutes, and so does veil-rescue.ps1.
+# removes the block after eight minutes, and so does veil-rescue.ps1.
 #
 # At the end nothing is blocked, "block after reboot" is off, and the helper service is as it was before (a
 # service this script installed is removed; -Keep keeps it). The result is also in killswitch-report.txt.
-param([switch]$Keep)
+# -PlayTailscaled is for the build machine: it puts a program in Tailscale's place for the time of the check.
+param([switch]$Keep, [switch]$PlayTailscaled)
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -160,13 +161,110 @@ function Test-Loopback {
     finally { $c.Close(); $listener.Stop() }
 }
 
-# Veil's filters as Windows lists them.
-function Get-FilterCount {
-    $file = Join-Path $geo 'filters.xml'
-    & netsh.exe wfp show filters "file=$file" verbose=on | Out-Null
-    $n = ([regex]::Matches((Get-Content -LiteralPath $file -Raw), '<name>veil:[a-z-]+</name>')).Count
-    Remove-Item -LiteralPath $file -Force
-    $n
+# The names of Veil's filters as Windows lists them. What the TCP/IP driver enforces before the filtering service
+# runs is a list of its own.
+function Get-FilterNames {
+    foreach ($what in 'filters', 'boottimepolicy') {
+        $file = Join-Path $geo "$what.xml"
+        $options = @(if ($what -eq 'filters') { 'verbose=on' })
+        & netsh.exe wfp show $what "file=$file" @options | Out-Null
+        if (-not (Test-Path -LiteralPath $file)) { continue }
+        [regex]::Matches((Get-Content -LiteralPath $file -Raw), '<name>(veil:[a-z-]+)</name>') | ForEach-Object { $_.Groups[1].Value }
+        Remove-Item -LiteralPath $file -Force
+    }
+}
+function Get-FilterCount { @(Get-FilterNames).Count }
+function Format-Names($names) { (@($names) | Group-Object | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' ' }
+
+# ---- Tailscale ------------------------------------------------------------------------------------------------
+
+$tailnet = '100.101.1.1'   # this computer in the played Tailscale network
+$peer = '100.101.1.2'      # another one (nobody answers: only "blocked" and "sent" are told apart)
+$magicDns = '100.100.100.100'
+$behindExit = '203.0.113.77' # a site behind an exit node
+
+# An adapter like Tailscale's: made with the same driver, with a Tailscale address. False when it cannot be made.
+function New-Tailnet {
+    if (Get-NetAdapter -Name 'Tailscale*' -ErrorAction SilentlyContinue) { return $false }
+    $dll = (Join-Path $here 'wintun.dll').Replace('\', '\\')
+    Add-Type -Namespace VeilTest -Name Wintun -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("$dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+public static extern System.IntPtr WintunCreateAdapter(string name, string type, System.IntPtr guid);
+[System.Runtime.InteropServices.DllImport("$dll", SetLastError = true)]
+public static extern System.IntPtr WintunStartSession(System.IntPtr adapter, uint capacity);
+[System.Runtime.InteropServices.DllImport("$dll")]
+public static extern void WintunEndSession(System.IntPtr session);
+[System.Runtime.InteropServices.DllImport("$dll")]
+public static extern void WintunCloseAdapter(System.IntPtr adapter);
+"@
+    $script:tailAdapter = [VeilTest.Wintun]::WintunCreateAdapter('VeilTestTailnet', 'VeilTest', [IntPtr]::Zero)
+    if ($script:tailAdapter -eq [IntPtr]::Zero) { return $false }
+    $script:tailSession = [VeilTest.Wintun]::WintunStartSession($script:tailAdapter, 0x400000)
+    New-NetIPAddress -InterfaceAlias 'VeilTestTailnet' -IPAddress $tailnet -PrefixLength 10 -SkipAsSource $false | Out-Null
+    for ($i = 0; $i -lt 40; $i++) {
+        $a = Get-NetIPAddress -IPAddress $tailnet -ErrorAction SilentlyContinue
+        if ($a.AddressState -eq 'Preferred') {
+            New-NetRoute -DestinationPrefix "$behindExit/32" -InterfaceAlias 'VeilTestTailnet' -PolicyStore ActiveStore | Out-Null
+            return $true
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    $false
+}
+function Remove-Tailnet {
+    if ($script:tailSession -and $script:tailSession -ne [IntPtr]::Zero) { [VeilTest.Wintun]::WintunEndSession($script:tailSession) }
+    if ($script:tailAdapter -and $script:tailAdapter -ne [IntPtr]::Zero) { [VeilTest.Wintun]::WintunCloseAdapter($script:tailAdapter) }
+    $script:tailSession = $script:tailAdapter = [IntPtr]::Zero
+}
+
+# Sends a datagram: 0 when Windows lets it out, else the error. The filters answer at once with 10013.
+$blocked = 10013
+function Send-Probe([string]$to, [int]$port, [string]$from) {
+    $udp = $null
+    try {
+        $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Parse($from), 0))
+        $udp.Connect($to, $port)
+        [void]$udp.Send([byte[]](1, 2, 3), 3)
+        return 0
+    } catch {
+        $e = $_.Exception.GetBaseException()
+        if ($e -is [Net.Sockets.SocketException]) { return $e.ErrorCode }
+        return -1
+    } finally { if ($udp) { $udp.Close() } }
+}
+function Check-Send([string]$what, [int]$expected, [string]$to, [int]$port, [string]$from) {
+    $r = Send-Probe $to $port $from
+    Check $what ($r -eq $expected) "result $r"
+}
+
+# -PlayTailscaled: curl under the name and path of Tailscale's service, run by the system account ($user: by
+# this user instead), leaving through the physical adapter as the real one does.
+$tailFolder = Join-Path $env:ProgramFiles 'Tailscale'
+$tailProgram = Join-Path $tailFolder 'tailscaled.exe'
+function Test-Tailscaled([switch]$user) {
+    $arguments = "--interface $address -s -k -m 6 -o NUL https://$site/"
+    if ($user) {
+        $p = Start-Process -FilePath $tailProgram -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
+        return ($p.ExitCode -eq 0)
+    }
+    $name = 'VeilTestTailscaled'
+    $task = @{
+        TaskName = $name
+        Action = New-ScheduledTaskAction -Execute $tailProgram -Argument $arguments
+        Principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+        Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    }
+    Register-ScheduledTask @task -Force | Out-Null
+    try {
+        Start-ScheduledTask -TaskName $name
+        for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep -Milliseconds 300
+            $result = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
+            # Running, not run yet, queued.
+            if ($result -notin 267009, 267011, 267045) { return ($result -eq 0) }
+        }
+        return $false
+    } finally { Unregister-ScheduledTask -TaskName $name -Confirm:$false }
 }
 
 # ---- the run --------------------------------------------------------------------------------------------------
@@ -180,8 +278,9 @@ Log ('Veil kill switch check, ' + (Get-Date -Format s) + ', Windows ' + [Environ
 Log ('physical adapter: ' + $physical.InterfaceAlias)
 $hadService = [bool](Get-Service -Name $serviceName -ErrorAction SilentlyContinue)
 $app = $null
+$tailnetUp = $tailscaled = $false
 $failsafe = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command',
-    ('"Start-Sleep 300; & ''' + $helper + ''' --rescue"')
+    ('"Start-Sleep 480; & ''' + $helper + ''' --rescue"')
 try {
     Log 'Before'
     Check 'the internet answers' ((Test-Tcp $site 443) -and (Test-Tcp $site 443 $address))
@@ -201,6 +300,24 @@ try {
     Check 'the service is installed' ($p.ExitCode -eq 0) "exit code $($p.ExitCode) $why"
     if ($p.ExitCode -ne 0) { throw 'no helper service, nothing else can be checked' }
     Wait-For 'and answers' { (Get-Status).result -eq 'status' } 15
+
+    Log 'Tailscale (played by a virtual adapter)'
+    $tailnetUp = try { New-Tailnet } catch { Log "  $($_.Exception.Message)"; $false }
+    if ($tailnetUp) {
+        $kind = (Get-NetAdapter -Name 'VeilTestTailnet').InterfaceType
+        Check 'its adapter is of the kind the rules name' ($kind -eq 53) "type $kind"
+        Check-Send 'a program can send to a Tailscale address' 0 $peer 5000 $tailnet
+        Check-Send 'and to Tailscale''s DNS' 0 $magicDns 53 $tailnet
+        Check-Send 'and to a site behind an exit node' 0 $behindExit 5000 $tailnet
+        Check-Send 'and to a Tailscale address past the adapter' 0 $peer 5000 $address
+    } elseif ($PlayTailscaled) { Check 'the adapter could be made' $false }
+    else { Log '  (the adapter could not be made, or Tailscale is running: not checked)' }
+    if ($PlayTailscaled -and -not (Test-Path -LiteralPath $tailFolder)) {
+        $tailscaled = $true
+        New-Item -ItemType Directory -Path $tailFolder | Out-Null
+        Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\curl.exe') -Destination $tailProgram
+        Check 'the played Tailscale service reaches the internet' (Test-Tailscaled)
+    }
 
     Log 'No kill switch'
     $app = Start-Session $false
@@ -223,10 +340,23 @@ try {
     Check 'session: but not past it' (-not (Test-Tcp $direct 443 $address))
     Check 'session: names get the tunnel''s own addresses' (Test-TunnelName)
 
+    if ($tailnetUp) {
+        Check-Send 'session: a program can send to a Tailscale address' 0 $peer 5000 $tailnet
+        Check-Send 'session: Tailscale''s DNS stays closed' $blocked $magicDns 53 $tailnet
+        Check-Send 'session: a site behind an exit node stays closed' $blocked $behindExit 5000 $tailnet
+        Check-Send 'session: a Tailscale address past its adapter stays closed' $blocked $peer 5000 $address
+    }
+    if ($tailscaled) {
+        Check 'session: Tailscale''s service reaches the internet' (Test-Tailscaled)
+        Check 'session: the same program run by someone else does not' (-not (Test-Tailscaled -user))
+    }
+
     Log 'Held'
     Stop-Process -Id $app.Id -Force
     Wait-For 'the app dies: the tunnel ends, the block stays' { $s = Get-Status; $s.block -eq 'held' -and -not $s.running } 15
     Expect-Blocked 'held'
+    if ($tailnetUp) { Check-Send 'held: Tailscale addresses are closed' $blocked $peer 5000 $tailnet }
+    if ($tailscaled) { Check 'held: and so is its service' (-not (Test-Tailscaled)) }
     $r = Ask @{ cmd = 'github_direct'; on = $true }
     Check 'held: the helper can ask for names' ($r.result -eq 'ok') ($r | ConvertTo-Json -Compress)
     $r = Ask @{ cmd = 'fetch_github'; url = $asset; name = 'latest.json' }
@@ -241,10 +371,12 @@ try {
     Log 'Block after reboot (armed only: this script does not restart Windows)'
     $r = Ask @{ cmd = 'persist'; armed = $true; server = (Get-Server); bundle = $helper }
     Check 'arming answers' ($r.result -eq 'ok' -and (Get-Status).persist_armed) ($r | ConvertTo-Json -Compress)
-    $armed = Get-FilterCount
+    $names = @(Get-FilterNames)
+    Check 'Windows lists the boot filters' (($names -contains 'veil:persist') -and ($names -contains 'veil:boot-time')) (Format-Names $names)
     [void](Ask @{ cmd = 'stop' })
     Check 'off: the internet is back although the boot block is armed' ((Test-Tcp $site 443) -and (Test-Dns $site $address))
-    Check 'off: the boot filters are still there' ((Get-FilterCount) -gt 20) "$armed before"
+    $names = @(Get-FilterNames)
+    Check 'off: the boot filters are still there' ($names -contains 'veil:persist') (Format-Names $names)
     Restart-Service -Name $serviceName -Force
     Wait-For 'a restarted service leaves the internet open' { (Get-Status).block -eq 'off' } 15
     Check 'and it is open' (Test-Tcp $site 443)
@@ -264,6 +396,8 @@ try {
     Log ('  FAIL ' + $_.Exception.Message + ' ' + $_.InvocationInfo.PositionMessage)
 } finally {
     if ($app) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
+    try { Remove-Tailnet } catch { }
+    if ($tailscaled) { Remove-Item -LiteralPath $tailFolder -Recurse -Force -ErrorAction SilentlyContinue }
     Start-Process -FilePath $helper -ArgumentList '--rescue' -Wait -WindowStyle Hidden
     if ($hadService -or $Keep) {
         Start-Service -Name $serviceName -ErrorAction SilentlyContinue
