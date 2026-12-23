@@ -9,8 +9,9 @@
 #
 # At the end nothing is blocked, "block after reboot" is off, and the helper service is as it was before (a
 # service this script installed is removed; -Keep keeps it). The result is also in killswitch-report.txt.
-# -PlayTailscaled is for the build machine: it puts a program in Tailscale's place for the time of the check.
-param([switch]$Keep, [switch]$PlayTailscaled)
+# -BuildMachine is for the build machine only: it also puts a program in Tailscale's place for a while and starts
+# Windows' own filtering service again.
+param([switch]$Keep, [switch]$BuildMachine)
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -161,20 +162,46 @@ function Test-Loopback {
     finally { $c.Close(); $listener.Stop() }
 }
 
-# The names of Veil's filters as Windows lists them. What the TCP/IP driver enforces before the filtering service
-# runs is a list of its own.
-function Get-FilterNames {
-    foreach ($what in 'filters', 'boottimepolicy') {
-        $file = Join-Path $geo "$what.xml"
-        $options = @(if ($what -eq 'filters') { 'verbose=on' })
-        & netsh.exe wfp show $what "file=$file" @options | Out-Null
-        if (-not (Test-Path -LiteralPath $file)) { continue }
-        [regex]::Matches((Get-Content -LiteralPath $file -Raw), '<name>(veil:[a-z-]+)</name>') | ForEach-Object { $_.Groups[1].Value }
-        Remove-Item -LiteralPath $file -Force
+# Veil's running filters as Windows lists them (netsh leaves out those of "block after reboot").
+function Get-FilterCount {
+    $file = Join-Path $geo 'filters.xml'
+    & netsh.exe wfp show filters "file=$file" verbose=on | Out-Null
+    $n = ([regex]::Matches((Get-Content -LiteralPath $file -Raw), '<name>veil:[a-z-]+</name>')).Count
+    Remove-Item -LiteralPath $file -Force
+    $n
+}
+
+# The start of Windows as the filters see it, without a restart: the filtering service starts again while Veil's
+# helper is stopped. All that is left then is what Windows itself keeps for "block after reboot".
+function Test-Boot {
+    Stop-Service -Name $serviceName -Force
+    $old = (Get-CimInstance Win32_Service -Filter "Name='BFE'").ProcessId
+    try { Restart-Service -Name 'BFE' -Force -ErrorAction Stop }
+    catch {
+        Log "  (the filtering service does not stop: $($_.Exception.Message))"
+        try { Stop-Process -Id $old -Force -ErrorAction Stop } catch { Log "  (nor can it be ended: $($_.Exception.Message))" }
+        for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Seconds 1
+            Start-Service -Name 'BFE' -ErrorAction SilentlyContinue
+            if ((Get-Service -Name 'BFE').Status -eq 'Running') { break }
+        }
+    }
+    $new = (Get-CimInstance Win32_Service -Filter "Name='BFE'").ProcessId
+    if ($new -and $new -ne $old) {
+        Check 'boot: without the helper a program cannot reach the internet' (-not (Test-Tcp $site 443 $address))
+        Check 'boot: nor a public DNS server' (-not (Test-Dns $site $address))
+        Check 'boot: loopback works' (Test-Loopback)
+        Start-Service -Name 'mpssvc' -ErrorAction SilentlyContinue
+        Start-Service -Name $serviceName
+        Wait-For 'boot: the helper starts and keeps the block' { (Get-Status).block -eq 'boot' } 20
+        Check 'boot: a program still cannot reach the internet' (-not (Test-Tcp $site 443 $address))
+        [void](Ask @{ cmd = 'stop' })
+        Check 'boot: stop opens the internet' ((Test-Tcp $site 443) -and (Test-Dns $site $address))
+    } else {
+        Log '  (the start of Windows cannot be played here: not checked)'
+        Start-Service -Name $serviceName
     }
 }
-function Get-FilterCount { @(Get-FilterNames).Count }
-function Format-Names($names) { (@($names) | Group-Object | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' ' }
 
 # ---- Tailscale ------------------------------------------------------------------------------------------------
 
@@ -196,6 +223,10 @@ public static extern System.IntPtr WintunStartSession(System.IntPtr adapter, uin
 public static extern void WintunEndSession(System.IntPtr session);
 [System.Runtime.InteropServices.DllImport("$dll")]
 public static extern void WintunCloseAdapter(System.IntPtr adapter);
+[System.Runtime.InteropServices.DllImport("$dll", SetLastError = true)]
+public static extern System.IntPtr WintunReceivePacket(System.IntPtr session, out uint size);
+[System.Runtime.InteropServices.DllImport("$dll")]
+public static extern void WintunReleaseReceivePacket(System.IntPtr session, System.IntPtr packet);
 "@
     $script:tailAdapter = [VeilTest.Wintun]::WintunCreateAdapter('VeilTestTailnet', 'VeilTest', [IntPtr]::Zero)
     if ($script:tailAdapter -eq [IntPtr]::Zero) { return $false }
@@ -217,27 +248,47 @@ function Remove-Tailnet {
     $script:tailSession = $script:tailAdapter = [IntPtr]::Zero
 }
 
-# Sends a datagram: 0 when Windows lets it out, else the error. The filters answer at once with 10013.
-$blocked = 10013
-function Send-Probe([string]$to, [int]$port, [string]$from) {
-    $udp = $null
-    try {
-        $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Parse($from), 0))
-        $udp.Connect($to, $port)
-        [void]$udp.Send([byte[]](1, 2, 3), 3)
-        return 0
-    } catch {
-        $e = $_.Exception.GetBaseException()
-        if ($e -is [Net.Sockets.SocketException]) { return $e.ErrorCode }
-        return -1
-    } finally { if ($udp) { $udp.Close() } }
-}
-function Check-Send([string]$what, [int]$expected, [string]$to, [int]$port, [string]$from) {
-    $r = Send-Probe $to $port $from
-    Check $what ($r -eq $expected) "result $r"
+# The packets that Windows gave to the adapter since the last call, as "protocol address port".
+function Read-Tailnet {
+    while ($true) {
+        $size = [uint32]0
+        $packet = [VeilTest.Wintun]::WintunReceivePacket($script:tailSession, [ref]$size)
+        if ($packet -eq [IntPtr]::Zero) { return }
+        $b = [byte[]]::new($size)
+        [Runtime.InteropServices.Marshal]::Copy($packet, $b, 0, $size)
+        [VeilTest.Wintun]::WintunReleaseReceivePacket($script:tailSession, $packet)
+        $at = ($b[0] -band 15) * 4
+        if (($b[0] -shr 4) -eq 4 -and $size -ge $at + 4) {
+            "$($b[9]) $($b[16]).$($b[17]).$($b[18]).$($b[19]) $([int]$b[$at + 2] * 256 + $b[$at + 3])"
+        }
+    }
 }
 
-# -PlayTailscaled: curl under the name and path of Tailscale's service, run by the system account ($user: by
+# Whether a datagram that a program sends from the Tailscale address comes out of the adapter. Windows does not
+# tell a program that its datagram was blocked, so only the adapter knows.
+function Test-Tailnet([string]$to, [int]$port) {
+    [void]@(Read-Tailnet)
+    $udp = $null
+    try {
+        $udp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Parse($tailnet), 0))
+        [void]$udp.Send([byte[]](1, 2, 3), 3, $to, $port)
+    } catch { } finally { if ($udp) { $udp.Close() } }
+    for ($i = 0; $i -lt 10; $i++) {
+        Start-Sleep -Milliseconds 100
+        if (@(Read-Tailnet) -contains "17 $to $port") { return $true }
+    }
+    $false
+}
+
+# Whether Windows refuses a TCP connection at once, as the filters do. Without them it waits for an answer.
+function Test-Refused([string]$to, [int]$port, [string]$from) {
+    $client = [Net.Sockets.TcpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Parse($from), 0))
+    try { [void]$client.ConnectAsync($to, $port).Wait(1500); $false }
+    catch { $_.Exception.GetBaseException().ErrorCode -eq 10013 }
+    finally { $client.Close() }
+}
+
+# -BuildMachine: curl under the name and path of Tailscale's service, run by the system account ($user: by
 # this user instead), leaving through the physical adapter as the real one does.
 $tailFolder = Join-Path $env:ProgramFiles 'Tailscale'
 $tailProgram = Join-Path $tailFolder 'tailscaled.exe'
@@ -306,13 +357,13 @@ try {
     if ($tailnetUp) {
         $kind = (Get-NetAdapter -Name 'VeilTestTailnet').InterfaceType
         Check 'its adapter is of the kind the rules name' ($kind -eq 53) "type $kind"
-        Check-Send 'a program can send to a Tailscale address' 0 $peer 5000 $tailnet
-        Check-Send 'and to Tailscale''s DNS' 0 $magicDns 53 $tailnet
-        Check-Send 'and to a site behind an exit node' 0 $behindExit 5000 $tailnet
-        Check-Send 'and to a Tailscale address past the adapter' 0 $peer 5000 $address
-    } elseif ($PlayTailscaled) { Check 'the adapter could be made' $false }
+        Check 'a program can send to a Tailscale address' (Test-Tailnet $peer 5000)
+        Check 'and to Tailscale''s DNS' (Test-Tailnet $magicDns 53)
+        Check 'and to a site behind an exit node' (Test-Tailnet $behindExit 5000)
+        Check 'and to a Tailscale address past the adapter' (-not (Test-Refused $peer 5000 $address))
+    } elseif ($BuildMachine) { Check 'the adapter could be made' $false }
     else { Log '  (the adapter could not be made, or Tailscale is running: not checked)' }
-    if ($PlayTailscaled -and -not (Test-Path -LiteralPath $tailFolder)) {
+    if ($BuildMachine -and -not (Test-Path -LiteralPath $tailFolder)) {
         $tailscaled = $true
         New-Item -ItemType Directory -Path $tailFolder | Out-Null
         Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\curl.exe') -Destination $tailProgram
@@ -341,10 +392,11 @@ try {
     Check 'session: names get the tunnel''s own addresses' (Test-TunnelName)
 
     if ($tailnetUp) {
-        Check-Send 'session: a program can send to a Tailscale address' 0 $peer 5000 $tailnet
-        Check-Send 'session: Tailscale''s DNS stays closed' $blocked $magicDns 53 $tailnet
-        Check-Send 'session: a site behind an exit node stays closed' $blocked $behindExit 5000 $tailnet
-        Check-Send 'session: a Tailscale address past its adapter stays closed' $blocked $peer 5000 $address
+        Check 'session: a program can send to a Tailscale address' (Test-Tailnet $peer 5000)
+        Check 'session: and connect to it' (-not (Test-Refused $peer 5000 $tailnet))
+        Check 'session: Tailscale''s DNS stays closed' (-not (Test-Tailnet $magicDns 53))
+        Check 'session: a site behind an exit node stays closed' (-not (Test-Tailnet $behindExit 5000))
+        Check 'session: a Tailscale address past its adapter stays closed' (Test-Refused $peer 5000 $address)
     }
     if ($tailscaled) {
         Check 'session: Tailscale''s service reaches the internet' (Test-Tailscaled)
@@ -355,7 +407,7 @@ try {
     Stop-Process -Id $app.Id -Force
     Wait-For 'the app dies: the tunnel ends, the block stays' { $s = Get-Status; $s.block -eq 'held' -and -not $s.running } 15
     Expect-Blocked 'held'
-    if ($tailnetUp) { Check-Send 'held: Tailscale addresses are closed' $blocked $peer 5000 $tailnet }
+    if ($tailnetUp) { Check 'held: Tailscale addresses are closed' (-not (Test-Tailnet $peer 5000)) }
     if ($tailscaled) { Check 'held: and so is its service' (-not (Test-Tailscaled)) }
     $r = Ask @{ cmd = 'github_direct'; on = $true }
     Check 'held: the helper can ask for names' ($r.result -eq 'ok') ($r | ConvertTo-Json -Compress)
@@ -371,12 +423,9 @@ try {
     Log 'Block after reboot (armed only: this script does not restart Windows)'
     $r = Ask @{ cmd = 'persist'; armed = $true; server = (Get-Server); bundle = $helper }
     Check 'arming answers' ($r.result -eq 'ok' -and (Get-Status).persist_armed) ($r | ConvertTo-Json -Compress)
-    $names = @(Get-FilterNames)
-    Check 'Windows lists the boot filters' (($names -contains 'veil:persist') -and ($names -contains 'veil:boot-time')) (Format-Names $names)
     [void](Ask @{ cmd = 'stop' })
     Check 'off: the internet is back although the boot block is armed' ((Test-Tcp $site 443) -and (Test-Dns $site $address))
-    $names = @(Get-FilterNames)
-    Check 'off: the boot filters are still there' ($names -contains 'veil:persist') (Format-Names $names)
+    if ($BuildMachine) { Test-Boot }
     Restart-Service -Name $serviceName -Force
     Wait-For 'a restarted service leaves the internet open' { (Get-Status).block -eq 'off' } 15
     Check 'and it is open' (Test-Tcp $site 443)

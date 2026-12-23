@@ -16,6 +16,9 @@ a prerelease first.
 - Linux: a helper that crashed left the route to the VPN server behind.
 - Windows: TUN mode could take all memory and CPU: multicast and broadcast went around in a loop through the
   tunnel. They are no longer relayed.
+- Windows: "Block after reboot" ended when Windows' filtering service started and came back only with the helper,
+  some seconds later: Windows ignores filters of a provider that names no service. It is named now, and the
+  filters of earlier test builds are replaced when the helper starts.
 - Windows: TUN mode did not start when the Administrators group owned the data folder.
 - A TUN start that failed on the data folder returned before the kill switch was engaged.
 

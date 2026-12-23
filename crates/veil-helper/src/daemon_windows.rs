@@ -186,6 +186,11 @@ async fn serve(sid: String, stop: Arc<Notify>) -> Result<()> {
         .and_then(|p| crate::file_hash(&p).ok())
         .unwrap_or_default();
     let shared = Daemon::new(Box::new(WindowsHost { sid: sid.clone() }), binary_hash);
+    match crate::killswitch::wfp::renew_provider() {
+        Ok(true) => tracing::info!("kill switch: the filters of an older version now name the service"),
+        Ok(false) => {}
+        Err(e) => tracing::error!("kill switch: cannot renew the filters of an older version: {e:#}"),
+    }
     // The block that was in force, or the one from before the restart, before the first request.
     daemon::boot_block(&shared).await;
     tokio::spawn(daemon::watchdog(shared.clone()));

@@ -439,7 +439,7 @@ pub fn engine_sddl() -> String {
 #[cfg(windows)]
 pub use self::sys::{
     apply, current_gateway, current_tun, dns_guard, flush, kernel_anchor, lifted_since_boot, persistent_installed,
-    problems, release, remove_everything, set_persistent,
+    problems, release, remove_everything, renew_provider, set_persistent,
 };
 
 /// The Windows API side: one engine session per operation, one transaction per change.
@@ -460,6 +460,7 @@ mod sys {
 
     use super::*;
     use crate::windows_native as native;
+    use crate::windows_plan::SERVICE_NAME;
 
     /// How long a transaction waits for another program's. The default is much longer.
     const TXN_WAIT_MS: u32 = 15_000;
@@ -531,13 +532,21 @@ mod sys {
 
         /// The provider and the sublayer, persistent so that the persistent filters may refer to them.
         fn ensure_container(&self) -> Result<()> {
+            self.add_container(Some(SERVICE_NAME))
+        }
+
+        /// `service`: BFE ignores the persistent filters of a provider when it starts, unless the provider names
+        /// a Windows service that starts automatically.
+        fn add_container(&self, service: Option<&str>) -> Result<()> {
             let mut name = native::wide("Veil");
             let mut text = native::wide("Veil kill switch");
             let display = FWPM_DISPLAY_DATA0 { name: name.as_mut_ptr(), description: text.as_mut_ptr() };
+            let mut service = service.map(native::wide);
             let provider = FWPM_PROVIDER0 {
                 providerKey: guid(PROVIDER_KEY),
                 displayData: display,
                 flags: FWPM_PROVIDER_FLAG_PERSISTENT,
+                serviceName: service.as_mut().map_or(null_mut(), |s| s.as_mut_ptr()),
                 ..Default::default()
             };
             check_or(
@@ -561,8 +570,47 @@ mod sys {
             )
         }
 
+        fn remove_container(&self) -> Result<()> {
+            let (sublayer, provider) = (guid(SUBLAYER_KEY), guid(PROVIDER_KEY));
+            check_or(
+                "FwpmSubLayerDeleteByKey0",
+                unsafe { FwpmSubLayerDeleteByKey0(self.0, &sublayer) },
+                FWP_E_SUBLAYER_NOT_FOUND,
+            )?;
+            check_or(
+                "FwpmProviderDeleteByKey0",
+                unsafe { FwpmProviderDeleteByKey0(self.0, &provider) },
+                FWP_E_PROVIDER_NOT_FOUND,
+            )
+        }
+
+        /// The service that the installed provider names (empty: none). `None` without a provider.
+        fn provider_service(&self) -> Result<Option<String>> {
+            let mut provider: *mut FWPM_PROVIDER0 = null_mut();
+            let code = unsafe { FwpmProviderGetByKey0(self.0, &guid(PROVIDER_KEY), &mut provider) };
+            if code == FWP_E_PROVIDER_NOT_FOUND as u32 {
+                return Ok(None);
+            }
+            check("FwpmProviderGetByKey0", code)?;
+            // SAFETY: BFE returned a valid provider, freed below.
+            let service = unsafe { native::from_wide_ptr((*provider).serviceName) };
+            unsafe { FwpmFreeMemory0((&raw mut provider).cast::<*mut c_void>()) };
+            Ok(Some(service))
+        }
+
         /// Every filter of Veil's provider, in all layers and with every lifetime.
         fn filters(&self) -> Result<Vec<Installed>> {
+            let pages = self.pages()?;
+            let installed = pages.iter().flat_map(Page::ours).map(|f| Installed {
+                key: f.filterKey,
+                flags: f.flags,
+                line: unsafe { native::from_wide_ptr(f.displayData.description) },
+            });
+            Ok(installed.collect())
+        }
+
+        /// What BFE lists for Veil's provider, in its own memory.
+        fn pages(&self) -> Result<Vec<Page>> {
             const PAGE: u32 = 256;
             let mut out = Vec::new();
             for layer in LAYERS {
@@ -588,20 +636,7 @@ mod sys {
                         break Err(e);
                     }
                     if !entries.is_null() {
-                        for i in 0..count as usize {
-                            // SAFETY: BFE returned `count` valid pointers, freed below as one block.
-                            let f = unsafe { &**entries.add(i) };
-                            let ours = !f.providerKey.is_null()
-                                && same(unsafe { &*f.providerKey }, &guid(PROVIDER_KEY));
-                            if ours {
-                                out.push(Installed {
-                                    key: f.filterKey,
-                                    flags: f.flags,
-                                    line: unsafe { native::from_wide_ptr(f.displayData.description) },
-                                });
-                            }
-                        }
-                        unsafe { FwpmFreeMemory0((&raw mut entries).cast::<*mut c_void>()) };
+                        out.push(Page { entries, count: count as usize });
                     }
                     if count < PAGE {
                         break Ok(());
@@ -670,6 +705,27 @@ mod sys {
             };
             let mut id = 0u64;
             check("FwpmFilterAdd0", unsafe { FwpmFilterAdd0(self.0, &filter, null_mut(), &mut id) })
+        }
+    }
+
+    /// One answer of `FwpmFilterEnum0`.
+    struct Page {
+        entries: *mut *mut FWPM_FILTER0,
+        count: usize,
+    }
+
+    impl Page {
+        fn ours(&self) -> impl Iterator<Item = &FWPM_FILTER0> {
+            // SAFETY: BFE returned `count` valid pointers, freed as one block with the page.
+            (0..self.count).map(|i| unsafe { &**self.entries.add(i) }).filter(|f| {
+                !f.providerKey.is_null() && same(unsafe { &*f.providerKey }, &guid(PROVIDER_KEY))
+            })
+        }
+    }
+
+    impl Drop for Page {
+        fn drop(&mut self) {
+            unsafe { FwpmFreeMemory0((&raw mut self.entries).cast::<*mut c_void>()) };
         }
     }
 
@@ -986,12 +1042,45 @@ mod sys {
         let filters = Wfp::open(false)?.filters()?;
         let count = |flag: u32| filters.iter().filter(|f| f.flags & flag != 0).count();
         let (persistent, boot) = (count(FWPM_FILTER_FLAG_PERSISTENT), count(FWPM_FILTER_FLAG_BOOTTIME));
-        tracing::info!("kill switch: block after reboot has {persistent} persistent and {boot} boot-time filters");
+        let disabled = count(FWPM_FILTER_FLAG_DISABLED);
+        tracing::info!(
+            "kill switch: block after reboot has {persistent} persistent and {boot} boot-time filters, {disabled} disabled"
+        );
         let wanted = servers.map_or(0, |s| render_persistent(s).len() / 2);
         if persistent != wanted {
             bail!("{persistent} filters of the block after reboot are installed, not {wanted}");
         }
         Ok(())
+    }
+
+    /// At the start of the helper: the first test builds registered a provider without a service, whose
+    /// "block after reboot" ended when BFE started. Replaces such a provider in one transaction and puts every
+    /// filter back as it was. Returns whether there was one.
+    pub fn renew_provider() -> Result<bool> {
+        const LIFETIME: u32 = FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_BOOTTIME;
+        let wfp = Wfp::open(false)?;
+        if wfp.provider_service()?.is_none_or(|s| s == SERVICE_NAME) {
+            return Ok(false);
+        }
+        wfp.transaction(|w| {
+            let pages = w.pages()?;
+            for f in pages.iter().flat_map(Page::ours) {
+                check("FwpmFilterDeleteByKey0", unsafe { FwpmFilterDeleteByKey0(w.0, &f.filterKey) })?;
+            }
+            w.remove_container()?;
+            w.ensure_container()?;
+            for f in pages.iter().flat_map(Page::ours) {
+                let copy = FWPM_FILTER0 {
+                    flags: f.flags & LIFETIME,
+                    filterId: 0,
+                    effectiveWeight: Default::default(),
+                    ..*f
+                };
+                let mut id = 0u64;
+                check("FwpmFilterAdd0", unsafe { FwpmFilterAdd0(w.0, &copy, null_mut(), &mut id) })?;
+            }
+            Ok(true)
+        })
     }
 
     /// Whether filters of "block after reboot" are installed.
@@ -1007,17 +1096,7 @@ mod sys {
             for f in w.filters()?.iter() {
                 w.delete(f)?;
             }
-            let (sublayer, provider) = (guid(SUBLAYER_KEY), guid(PROVIDER_KEY));
-            check_or(
-                "FwpmSubLayerDeleteByKey0",
-                unsafe { FwpmSubLayerDeleteByKey0(w.0, &sublayer) },
-                FWP_E_SUBLAYER_NOT_FOUND,
-            )?;
-            check_or(
-                "FwpmProviderDeleteByKey0",
-                unsafe { FwpmProviderDeleteByKey0(w.0, &provider) },
-                FWP_E_PROVIDER_NOT_FOUND,
-            )
+            w.remove_container()
         })?;
         match wfp.filters()?.len() {
             0 => Ok(()),
@@ -1118,6 +1197,36 @@ mod sys {
             assert!(same(&c.list[0].fieldKey, &FWPM_CONDITION_IP_DESTINATION_ADDRESS));
             assert!(same(&c.list[1].fieldKey, &FWPM_CONDITION_IP_FORWARD_INTERFACE));
             assert_eq!(unsafe { *c.list[1].conditionValue.Anonymous.uint64 }, 7);
+        }
+
+        /// Needs administrator rights and changes the filters of this computer: CI runs it.
+        #[test]
+        #[ignore = "changes the filters of this computer"]
+        fn live_a_provider_without_a_service_is_replaced() {
+            remove_everything().unwrap();
+            let wfp = Wfp::open(false).unwrap();
+            assert_eq!(wfp.provider_service().unwrap(), None);
+            assert!(!renew_provider().unwrap());
+            wfp.transaction(|w| w.add_container(None)).unwrap();
+            set_persistent(Some(&[("203.0.113.7".parse().unwrap(), 443)])).unwrap();
+            let list = || {
+                let installed = wfp.filters().unwrap();
+                let mut lines: Vec<_> = installed
+                    .iter()
+                    .map(|f| (f.line.clone(), f.is_boot_copy(), f.flags & FWPM_FILTER_FLAG_BOOTTIME))
+                    .collect();
+                lines.sort();
+                lines
+            };
+            let before = list();
+            assert!(before.len() > 40, "{before:?}");
+            assert_eq!(wfp.provider_service().unwrap().as_deref(), Some(""));
+            assert!(renew_provider().unwrap());
+            assert_eq!(wfp.provider_service().unwrap().as_deref(), Some(SERVICE_NAME));
+            assert_eq!(list(), before);
+            assert!(!renew_provider().unwrap());
+            remove_everything().unwrap();
+            assert_eq!(wfp.provider_service().unwrap(), None);
         }
 
         #[test]

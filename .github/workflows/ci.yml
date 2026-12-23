@@ -120,6 +120,8 @@ jobs:
       - run: cargo clippy --locked --all-targets -p veil-helper -p veil-sysproxy -- -D warnings
       # Not veil-app: a Tauri test program lacks the manifest that Windows needs to start it.
       - run: cargo test --locked -p veil-helper -p veil-config -p veil-sysproxy
+      # On the real Windows Filtering Platform; nothing is blocked by it.
+      - run: cargo test --locked -p veil-helper -- --ignored live_
       - name: PowerShell syntax
         shell: powershell
         run: |
@@ -141,6 +143,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: tauri-cli
         shell: bash
         run: |
@@ -149,6 +153,12 @@ jobs:
       - name: Build the packages
         shell: bash
         run: bash app/build-windows.sh
+      # Before the test, which cuts this machine off the network.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: dist/windows-release/*
+          if-no-files-found: error
       - name: Install
         shell: powershell
         run: |
@@ -163,7 +173,7 @@ jobs:
         env:
           VEIL_REPORT_DIR: ${{ github.workspace }}
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Veil\killswitch-test.ps1" -Keep -PlayTailscaled
+          powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Veil\killswitch-test.ps1" -Keep -BuildMachine
           exit $LASTEXITCODE
       - name: Helper log
         if: always()
@@ -182,10 +192,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-live
-          path: |
-            killswitch-report.txt
-            dist/windows-release/*
+          name: windows-live-report
+          path: killswitch-report.txt
           if-no-files-found: warn
 
   licenses:
